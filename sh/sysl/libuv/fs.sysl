@@ -114,7 +114,7 @@ struct File
         val r: *c.Fs = ptr_cast(&req[0])
         val b: *c.Buf = ptr_cast(&bufs[0])
 
-        c.buf_set(b, as_ptr(bytes), bytes.len)
+        c.buf_set_const(b, as_ptr(bytes), bytes.len)
 
         val n = c.fs_write(default_loop().raw(), r, self.fd, b, 1, offset, null)
 

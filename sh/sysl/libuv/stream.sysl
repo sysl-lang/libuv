@@ -172,7 +172,7 @@ trait Stream: Handle
         var b: [c.BUF_WORDS]u64 = [0; c.BUF_WORDS]
         val p: *c.Buf = ptr_cast(&b[0])
 
-        c.buf_set(p, as_ptr(bytes), bytes.len)
+        c.buf_set_const(p, as_ptr(bytes), bytes.len)
         counted(isize(c.try_write(self.stream_ptr(), p, 1)))
 
     /** Close this half of the stream once everything queued has been written, and call `cb` when

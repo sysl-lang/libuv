@@ -96,7 +96,7 @@ private[libuv] blank_address() -> Address = Address([0; c.SOCKADDR_WORDS])
 
 // A copy of whatever libuv or the platform left at an address, into storage of our own. libuv
 // answers a peer's address into a `sockaddr_storage`, and this is how one of those becomes a value.
-private[libuv] address_at(p: *c.SockAddr) -> Address = address_at_len(p, c.SOCKADDR_WORDS * 8)
+private[libuv] address_at(p: *const c.SockAddr) -> Address = address_at_len(p, c.SOCKADDR_WORDS * 8)
 
 // The same, for an address that is NOT in a `sockaddr_storage`.
 //
@@ -108,9 +108,9 @@ private[libuv] address_at(p: *c.SockAddr) -> Address = address_at_len(p, c.SOCKA
 //
 // The bytes past `len` stay zero, which is what a `sockaddr_storage` holds beyond the family it is
 // carrying anyway, so every reader below is unaffected.
-private[libuv] address_at_len(p: *c.SockAddr, len: usize) -> Address
+private[libuv] address_at_len(p: *const c.SockAddr, len: usize) -> Address
     var a = Address([0; c.SOCKADDR_WORDS])
-    val src: *u8 = ptr_cast(p)
+    val src: *const u8 = ptr_cast(p)
     val dst: *u8 = ptr_cast(&a.storage[0])
     val n = if len > c.SOCKADDR_WORDS * 8 then c.SOCKADDR_WORDS * 8 else len
 

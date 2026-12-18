@@ -29,6 +29,7 @@
  * which is why nothing above reads it as a sysl struct.  `uv_buf_init` returns one by value and
  * cannot fill the one an alloc callback is handed. */
 void sysl_uv_buf_set(uv_buf_t *buf, char *base, size_t len);
+void sysl_uv_buf_set_const(uv_buf_t *buf, const char *base, size_t len);
 char *sysl_uv_buf_base(const uv_buf_t *buf);
 size_t sysl_uv_buf_len(const uv_buf_t *buf);
 

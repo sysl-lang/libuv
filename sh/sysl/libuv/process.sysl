@@ -283,7 +283,7 @@ private on_default_path(file: string, env: []const string) -> Option[string]
 
     c.default_path(as_mut_ptr(bytes), size)
 
-    val dirs = from_cstring(as_ptr(bytes)).unwrap_or("")
+    val dirs = from_cstring(as_mut_ptr(bytes)).unwrap_or("")
 
     for dir in split(dirs, ":")
         if dir != ""

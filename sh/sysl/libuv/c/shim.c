@@ -15,6 +15,14 @@ void sysl_uv_buf_set(uv_buf_t *buf, char *base, size_t len) {
   buf->len = len;
 }
 
+/* `uv_buf_t.base` is a plain `char *` with no const form, though a write only reads through it.
+ * This is the one place a const input is stored into one, and the sysl side never writes through a
+ * buffer set this way. */
+void sysl_uv_buf_set_const(uv_buf_t *buf, const char *base, size_t len) {
+  buf->base = (char *)base;
+  buf->len = len;
+}
+
 char *sysl_uv_buf_base(const uv_buf_t *buf) { return buf->base; }
 
 size_t sysl_uv_buf_len(const uv_buf_t *buf) { return buf->len; }

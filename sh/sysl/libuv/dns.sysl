@@ -66,7 +66,7 @@ private resolve_done(req: *c.GetAddrInfo, status: i32, res: *c.AddrInfo) -> unit
         return
 
     var found: Buf[AddrInfo] = buf()
-    var p = res
+    var p: *const c.AddrInfo = res
 
     while p != null
         val name = c.ai_canonname(p)
