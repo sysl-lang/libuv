@@ -137,7 +137,7 @@ end Stat
 
 // `uv_dirent_t`, which `fs_scandir_next` fills in one entry at a time.
 struct Dirent
-    name: *u8
+    name: *const u8
     kind: i32
 
 // `uv_process_options_t`. The `stdio` array is built by the shim, since each element carries a
@@ -158,10 +158,10 @@ end ProcessOptions
 // ## Version and error reporting
 
 extern "uv_version" version() -> u32
-extern "uv_version_string" version_string() -> *u8
+extern "uv_version_string" version_string() -> *const u8
 
-extern "uv_strerror" strerror(err: i32) -> *u8
-extern "uv_err_name" err_name(err: i32) -> *u8
+extern "uv_strerror" strerror(err: i32) -> *const u8
+extern "uv_err_name" err_name(err: i32) -> *const u8
 extern "uv_translate_sys_error" translate_sys_error(sys_errno: i32) -> i32
 
 // ## The loop
@@ -192,7 +192,7 @@ extern "uv_unref" unref(h: *Handle)
 extern "uv_has_ref" has_ref(h: *const Handle) -> i32
 extern "uv_handle_size" handle_size(kind: i32) -> usize
 extern "uv_handle_get_type" handle_get_type(h: *const Handle) -> i32
-extern "uv_handle_type_name" handle_type_name(kind: i32) -> *u8
+extern "uv_handle_type_name" handle_type_name(kind: i32) -> *const u8
 extern "uv_handle_get_data" handle_get_data(h: *const Handle) -> *u8
 extern "uv_handle_set_data" handle_set_data(h: *Handle, data: *u8)
 extern "uv_handle_get_loop" handle_get_loop(h: *const Handle) -> *Loop
@@ -206,7 +206,7 @@ extern "uv_guess_handle" guess_handle(fd: i32) -> i32
 extern "uv_cancel" cancel(r: *Req) -> i32
 extern "uv_req_size" req_size(kind: i32) -> usize
 extern "uv_req_get_type" req_get_type(r: *const Req) -> i32
-extern "uv_req_type_name" req_type_name(kind: i32) -> *u8
+extern "uv_req_type_name" req_type_name(kind: i32) -> *const u8
 extern "uv_req_get_data" req_get_data(r: *const Req) -> *u8
 extern "uv_req_set_data" req_set_data(r: *Req, data: *u8)
 
@@ -337,7 +337,7 @@ extern "uv_kill" kill(pid: i32, signum: i32) -> i32
 // did not say, a bit set of `UV_RENAME` and `UV_CHANGE`, and a status that is negative on failure.
 
 extern "uv_fs_event_init" fs_event_init(l: *Loop, h: *FsEvent) -> i32
-extern "uv_fs_event_start" fs_event_start(h: *FsEvent, cb: *extern(*FsEvent, *u8, i32, i32) -> unit,
+extern "uv_fs_event_start" fs_event_start(h: *FsEvent, cb: *extern(*FsEvent, *const u8, i32, i32) -> unit,
                                           path: *const u8, flags: u32) -> i32
 extern "uv_fs_event_stop" fs_event_stop(h: *FsEvent) -> i32
 extern "uv_fs_event_getpath" fs_event_getpath(h: *FsEvent, buffer: *u8, size: *usize) -> i32
@@ -427,7 +427,7 @@ extern "uv_fs_req_cleanup" fs_req_cleanup(req: *Fs)
 extern "uv_fs_get_result" fs_get_result(req: *const Fs) -> isize
 extern "uv_fs_get_system_error" fs_get_system_error(req: *const Fs) -> i32
 extern "uv_fs_get_ptr" fs_get_ptr(req: *const Fs) -> *u8
-extern "uv_fs_get_path" fs_get_path(req: *const Fs) -> *u8
+extern "uv_fs_get_path" fs_get_path(req: *const Fs) -> *const u8
 extern "uv_fs_get_type" fs_get_type(req: *const Fs) -> i32
 extern "uv_fs_get_statbuf" fs_get_statbuf(req: *Fs) -> *Stat
 
@@ -532,7 +532,7 @@ extern "sysl_uv_ai_socktype" ai_socktype(ai: *const AddrInfo) -> i32
 extern "sysl_uv_ai_protocol" ai_protocol(ai: *const AddrInfo) -> i32
 extern "sysl_uv_ai_addr" ai_addr(ai: *const AddrInfo) -> *const SockAddr
 extern "sysl_uv_ai_addrlen" ai_addrlen(ai: *const AddrInfo) -> usize
-extern "sysl_uv_ai_canonname" ai_canonname(ai: *const AddrInfo) -> *u8
+extern "sysl_uv_ai_canonname" ai_canonname(ai: *const AddrInfo) -> *const u8
 
 extern "sysl_uv_ignore_sigpipe" ignore_sigpipe()
 

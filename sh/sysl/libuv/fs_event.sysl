@@ -101,7 +101,7 @@ impl Handle for FsEvent
 
 private noop_fs_event(r: Result[FsChange, Error]) -> unit = ()
 
-private fs_event_raised(h: *c.FsEvent, filename: *u8, events: i32, status: i32) -> unit
+private fs_event_raised(h: *c.FsEvent, filename: *const u8, events: i32, status: i32) -> unit
     val w: *FsEvent = ptr_cast(c.handle_get_data(ptr_cast(h)))
 
     if status < 0

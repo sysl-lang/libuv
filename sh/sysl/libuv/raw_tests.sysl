@@ -193,3 +193,14 @@ sending_a_file()
     unlink_sync(from).expect("removed")
     unlink_sync(to).expect("removed")
     rmdir_sync(dir).expect("removed")
+
+// The header returns `const char*` from each of these, so the raw layer says `*const u8` and each
+// feeds `from_cstring` as it is.
+@test("the raw name and message returns are const C strings")
+const_strings()
+    val name: *const u8 = c.err_name(-4095)
+    val why: *const u8 = c.strerror(-4095)
+    val ver: *const u8 = c.version_string()
+    assert_eq(from_cstring(name).unwrap_or("?"), "EOF")
+    assert_eq(from_cstring(why).unwrap_or("?"), "end of file")
+    assert(from_cstring(ver).unwrap_or("").len > 0)
