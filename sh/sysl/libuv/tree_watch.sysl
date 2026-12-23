@@ -1,0 +1,472 @@
+// Watching a directory and everything under it, with one behaviour on macOS and on Linux.
+//
+//     val w = watch_tree("site", (r) -> r match
+//         Ok(change) -> rebuild(change.path)              // "posts/first.md"
+//         Err(e) -> print(s"not all of it is watched: $e"))?
+//
+//     ...
+//     w.close()
+//
+// **`watch` reports what the platform said; this reports what changed.** It keeps a snapshot of the
+// tree -- every name, and the size, times and identity of what it names -- and takes an event as a
+// reason to look at one place again. What differs from the snapshot is the report, so the three
+// kinds of change mean the same thing whichever backend raised the event.
+//
+// ## The two backends
+//
+// On macOS one FSEvents watcher covers the tree. Everywhere else each directory has a watcher of its
+// own. The second also runs on macOS, which is how its tests run there; `watch_tree` picks.
+//
+// ## Why nothing made in a new directory is missed
+//
+// A directory made and filled at once is filled before it can be watched. So **a directory is
+// watched first and listed second**: what was made before the watcher is in the listing, what is made
+// after it is an event, and what is in both is reported once because the snapshot already has it.
+// The same is done for each directory the listing finds.
+//
+// On macOS a watcher that has been started is not yet watching: libuv builds the FSEvents stream on
+// another thread, and builds it again whenever a watcher on the loop is started or closed. The tree
+// is therefore compared with its snapshot once more, shortly after a watcher of its own starts.
+
+module sh.sysl.libuv
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+/** What happened to a name in a watched tree. */
+enum TreeChangeKind derives Display
+    /** The name appeared: made, or moved here. */
+    Created
+
+    /** The name went: removed, or moved away. */
+    Removed
+
+    /** What a file holds, or its attributes, changed -- or another file took its name, which is how
+     * many editors save. Never said of a directory.
+     */
+    Modified
+
+/** One change in a watched tree.
+ *
+ * `path` is relative to the directory being watched, with `/` between its parts. `is_dir` is what
+ * the name stood for, which after a `Removed` can no longer be asked of the file system.
+ */
+struct TreeChange
+    path: string
+    kind: TreeChangeKind
+    is_dir: bool
+
+// What tells one state of a file from another. The change time is here because a copy that keeps
+// the modification time still moves it.
+private struct Stamp
+    dev: u64
+    ino: u64
+    mode: u64
+    size: u64
+    mtime: FileTime
+    ctime: FileTime
+
+    same_object(self, o: Stamp) -> bool = self.dev == o.dev && self.ino == o.ino
+
+    same(self, o: Stamp) -> bool =
+        self.same_object(o) && self.mode == o.mode && self.size == o.size &&
+            same_time(self.mtime, o.mtime) && same_time(self.ctime, o.ctime)
+end Stamp
+
+private same_time(a: FileTime, b: FileTime) -> bool = a.seconds == b.seconds && a.nanos == b.nanos
+
+private stamp_of(s: Stat) -> Stamp = Stamp(s.dev, s.ino, s.mode, s.size, s.mtime, s.ctime)
+
+// One name in the snapshot. `complete` is whether a directory is both watched and listed; one that
+// is not is tried again whenever it is looked at.
+private struct Node
+    is_dir: bool
+    stamp: Stamp
+    children: Map[string, &Node]
+    watcher: Option[&FsEvent]
+    complete: bool
+
+private node_of(s: Stat) -> &Node = Node(s.is_dir(), stamp_of(s), map(), None, false)
+
+// Why a name is being looked at, which decides how much of it is.
+private enum Look
+    // An event said its contents or attributes changed.
+    Changed
+
+    // An event said the name appeared, went or moved.
+    Renamed
+
+    // Nothing was said: compare it, and everything under it, with the snapshot.
+    Compare
+
+    // As `Compare`, with every directory's watcher replaced: the directory may be a new one under
+    // the old name, even with the old inode number, and a watcher follows the directory it was
+    // given rather than the name.
+    Rewatch
+
+// How a watcher is started, a parameter so that a test can refuse one or act just before it.
+private[libuv] type StartWatcher = &Fn(&FsEvent, string,
+                                       @keeps &Fn(Result[FsChange, Error]) -> unit,
+                                       u32) -> Result[unit, Error]
+
+private[libuv] start_watcher(w: &FsEvent, path: string, cb: &Fn(Result[FsChange, Error]) -> unit,
+                             flags: u32) -> Result[unit, Error] = w.start(path, cb, flags)
+
+#if macos
+// Whether one watcher can cover a tree here.
+private[libuv] val ONE_WATCHER_PER_TREE: bool = true
+
+// How long after a watcher starts the tree is compared again, in milliseconds. `0` is never.
+private[libuv] val SETTLE_TREE: u64 = 500
+#else
+private[libuv] val ONE_WATCHER_PER_TREE: bool = false
+private[libuv] val SETTLE_TREE: u64 = 0
+#endif
+
+/** A watched directory tree. Made by `watch_tree`, and watching until `close`. */
+struct TreeWatch
+    private root: string
+    private base: string
+    private lp: &Loop
+    private single: bool
+    private start_one: StartWatcher
+    private top: &Node
+
+    // Open from the first to the last, so that there is always a handle whose closing says that the
+    // tree's has finished.
+    private settle: &Timer
+    private open: int
+
+    private starting: bool
+    private lost: bool
+    private closing: bool
+
+    private pending: Buf[Result[TreeChange, Error]]
+    private complaint: Option[Error]
+    private on_change: &Fn(Result[TreeChange, Error]) -> unit
+    private on_closed: &Fn() -> unit
+
+    /** The loop this tree is watched on. */
+    on_loop(*self) -> &Loop = self.lp
+
+    /** The directory being watched, with every symbolic link in its path followed. */
+    path(*self) -> string = self.root
+
+    /** Whether `close` has been called. */
+    is_closing(*self) -> bool = self.closing
+
+    /** Compare the whole tree with what has been reported, and report the difference, before this
+     * returns.
+     *
+     * **This is the answer to events the kernel dropped.** Its queue of them is finite, and libuv
+     * says nothing when it overflows, so a program that has just seen a very large number of changes
+     * calls this to be sure. It also tries again to watch any directory that could not be.
+     */
+    refresh(&self)
+        if self.closing || self.lost then return
+
+        look_at_root(self, Compare)
+        deliver(self)
+
+    /** Stop watching, and call `cb` once libuv has finished with every watcher. Nothing is reported
+     * from this call on. A second `close` does nothing, and its callback is not called.
+     */
+    close(&self, cb: &Fn() -> unit = noop)
+        if self.closing then return
+
+        self.closing = true
+        self.on_closed = cb
+        drop_watchers(self, self.top)
+        self.settle.close(() -> one_closed(self))
+
+end TreeWatch
+
+/** Watch the directory `path` and everything under it on `lp`, calling `cb` with each change.
+ *
+ * The tree is read once before this returns, and what is already there is not reported.
+ *
+ * - **A change is not missed because its directory is new.** Everything found in a directory that
+ *   appears is reported as `Created`, the directory before what is in it.
+ * - **A directory that goes is `Removed` along with everything known to be in it**, contents first. A
+ *   rename is a `Removed` under the old name and a `Created` under the new one, for a directory and
+ *   for all it holds.
+ * - **A change may be reported more than once**: one save is often several `Modified`. One undone
+ *   before it was looked at, a file made and removed at once, may not be reported at all.
+ * - **A symbolic link is a name and is not followed**, so a cycle of them is harmless, and a change
+ *   to what one points at is not reported. `path` itself may be a link, and is followed.
+ * - **A name that is not UTF-8 is left out**, and what is under it.
+ *
+ * **An `Err` in the callback means that part of the tree is not being watched**; the rest still is.
+ * `ENOSPC` is Linux's limit on watches (`fs.inotify.max_user_watches`), `EMFILE` a limit on
+ * descriptors, `EACCES` a directory that may not be read. `ENOENT` is the end: the watched directory
+ * itself went, everything in it has been reported as `Removed`, and nothing more will be. The tree
+ * is still to be closed.
+ *
+ * The same failures while the tree is first read are an `Err` from this call, and so are a path that
+ * is not there (`ENOENT`) and one that is not a directory (`ENOTDIR`). Nothing is left watching.
+ */
+watch_tree(path: string, cb: &Fn(Result[TreeChange, Error]) -> unit,
+           lp: &Loop = default_loop()) -> Result[&TreeWatch, Error] =
+    watch_tree_with(path, cb, lp, ONE_WATCHER_PER_TREE, start_watcher)
+
+// `watch_tree` with its backend chosen: `single` is one recursive watcher, and otherwise there is one
+// per directory.
+private[libuv] watch_tree_with(path: string, cb: &Fn(Result[TreeChange, Error]) -> unit, lp: &Loop,
+                               single: bool, start_one: StartWatcher) -> Result[&TreeWatch, Error]
+    val root = realpath_sync(path)?
+    val found = lstat_sync(root)?
+
+    if !found.is_dir() then return Err(Error(ENOTDIR))
+
+    val parts = root.split("/")
+    val settle = timer(lp)?
+    val t: &TreeWatch = TreeWatch(root, parts[parts.len - 1], lp, single, start_one, node_of(found),
+                                  settle, 1, true, false, false, buf(), None, cb, noop)
+
+    visit(t, t.top, "", Compare)
+    t.starting = false
+    t.pending = buf()
+
+    // Incomplete with no complaint is a directory that went while it was being read.
+    if t.complaint.is_some() || !t.top.complete
+        val e = t.complaint.unwrap_or(Error(ENOENT))
+
+        t.close()
+        return Err(e)
+
+    Ok(t)
+end watch_tree_with
+
+// -- Hearing of a change -----------------------------------------------------------------------
+
+// An event from the watcher on `dir`.
+private raised(t: &TreeWatch, dir: string, r: Result[FsChange, Error])
+    if t.closing || t.lost then return
+
+    r match
+        Err(e) -> complain(t, e)
+        Ok(change) ->
+            val look = if change.renamed() then Renamed else Changed
+
+            change.filename match
+                None -> if dir == "" then look_at_root(t, Compare) else look_along(t, dir, Compare)
+                Some(name) ->
+                    look_along(t, joined(dir, name), look)
+
+                    // What happens to the watched directory itself is reported under its own last
+                    // name, which an entry of it may share.
+                    if dir == "" && name == t.base && !t.lost
+                        look_at_root(t, if look == Renamed && !t.single then Rewatch else Compare)
+
+    deliver(t)
+end raised
+
+// Look at `rel`, or at the first directory on the way to it that the snapshot does not have: listing
+// that one finds the rest.
+private look_along(t: &TreeWatch, rel: string, look: Look)
+    val parts = rel.split("/")
+    var node = t.top
+    var at = ""
+
+    for i in 0..<parts.len
+        if i + 1 == parts.len
+            look_at(t, node, at, parts[i], look)
+            return
+
+        node.children.get(parts[i]) match
+            Some(next) if next.is_dir ->
+                node = next
+                at = joined(at, parts[i])
+            _ ->
+                look_at(t, node, at, parts[i], Renamed)
+                return
+end look_along
+
+private look_at_root(t: &TreeWatch, look: Look)
+    val there = lstat_sync(t.root) match
+        Ok(s) -> s.is_dir()
+        Err(e) -> !is_gone(e)
+
+    if there
+        visit(t, t.top, "", look)
+        return
+
+    t.lost = true
+    retire_children(t, t.top, "")
+    drop_watcher(t, t.top)
+    t.pending.push(Err(Error(ENOENT)))
+end look_at_root
+
+// Compare one name with the snapshot, and report how they differ.
+private look_at(t: &TreeWatch, parent: &Node, dir: string, name: string, look: Look)
+    val rel = joined(dir, name)
+    val known = parent.children.get(name)
+
+    lstat_sync(absolute(t, rel)) match
+        Err(e) ->
+            if !is_gone(e)
+                complain(t, e)
+            else if known.is_some()
+                parent.children.remove(name)
+                retire(t, known.unwrap(), rel)
+
+        Ok(s) -> known match
+            Some(node) if node.is_dir && s.is_dir() && node.stamp.same_object(stamp_of(s)) ->
+                look_at_known_dir(t, node, rel, look)
+
+            Some(node) if !node.is_dir && !s.is_dir() ->
+                val now = stamp_of(s)
+
+                // An event saying the contents changed is believed over an equal stamp: two writes
+                // within one tick of the file system's clock leave the same one.
+                if look == Changed || !node.stamp.same(now)
+                    node.stamp = now
+                    note(t, rel, Modified, false)
+
+            _ ->
+                if known.is_some() then retire(t, known.unwrap(), rel)
+
+                val node = node_of(s)
+
+                parent.children.put(name, node)
+                note(t, rel, Created, node.is_dir)
+                if node.is_dir then visit(t, node, rel, Compare)
+end look_at
+
+private look_at_known_dir(t: &TreeWatch, node: &Node, rel: string, look: Look) = look match
+    Compare -> visit(t, node, rel, Compare)
+    Rewatch -> visit(t, node, rel, Rewatch)
+    Renamed -> visit(t, node, rel, if t.single then Compare else Rewatch)
+    Changed -> if t.single || !node.complete then visit(t, node, rel, Compare)
+
+// Watch a directory if it needs a watcher, and only then compare its entries with the snapshot.
+private visit(t: &TreeWatch, node: &Node, rel: string, look: Look)
+    if t.starting && t.complaint.is_some() then return
+
+    node.complete = true
+
+    if (!t.single || rel == "") && (look == Rewatch || node.watcher.is_none())
+        val old = node.watcher
+
+        // The new watcher is started before the old one is closed. If they are on one directory
+        // libuv has a single kernel watch for both, and what is already queued on it is kept.
+        node.watcher = started_on(t, rel) match
+            Ok(w) -> Some(w)
+            Err(e) ->
+                node.complete = false
+                if !is_gone(e) then complain(t, e)
+                None
+
+        if old.is_some() then close_watcher(t, old.unwrap())
+
+    scandir_sync(absolute(t, rel)) match
+        Err(e) ->
+            // One that has gone is its parent's to report.
+            node.complete = false
+            if !is_gone(e) then complain(t, e)
+
+        Ok(entries) ->
+            val names: Buf[string] = buf()
+
+            for (name, _) in node.children
+                names.push(name)
+
+            for e in entries
+                if e.name != "" && !node.children.has(e.name) then names.push(e.name)
+
+            for name in names
+                look_at(t, node, rel, name, look)
+end visit
+
+// -- What is reported --------------------------------------------------------------------------
+
+private note(t: &TreeWatch, rel: string, kind: TreeChangeKind, is_dir: bool)
+    if !t.starting then t.pending.push(Ok(TreeChange(rel, kind, is_dir)))
+
+// One failure of a kind is reported per event: a limit reached at the top of a large new directory is
+// met again at every directory in it.
+private complain(t: &TreeWatch, e: Error)
+    if t.complaint.is_some() && t.complaint.unwrap() == e then return
+
+    t.complaint = Some(e)
+    t.pending.push(Err(e))
+
+// The callback runs only here, when the snapshot is whole again, so it may close the tree, refresh
+// it, or change the files.
+private deliver(t: &TreeWatch)
+    val batch = t.pending
+
+    t.pending = buf()
+    t.complaint = None
+
+    for r in batch
+        if t.closing then return
+        t.on_change(r)
+
+// Report everything under a name that has gone, then the name, and stop watching all of it.
+private retire(t: &TreeWatch, node: &Node, rel: string)
+    retire_children(t, node, rel)
+    drop_watcher(t, node)
+    note(t, rel, Removed, node.is_dir)
+
+private retire_children(t: &TreeWatch, node: &Node, rel: string)
+    for (name, child) in node.children
+        retire(t, child, joined(rel, name))
+
+    node.children.clear()
+
+// -- Watchers ----------------------------------------------------------------------------------
+
+private started_on(t: &TreeWatch, rel: string) -> Result[&FsEvent, Error]
+    val w = fs_event(t.lp)?
+    val flags = if t.single then FS_EVENT_RECURSIVE else 0
+    val started = t.start_one(w, absolute(t, rel), (r) -> raised(t, rel, r), flags)
+
+    t.open += 1
+
+    if started.is_err()
+        close_watcher(t, w)
+        return Err(started.unwrap_err())
+
+    if SETTLE_TREE != 0
+        t.settle.start(SETTLE_TREE, 0, () -> t.refresh())?
+
+    Ok(w)
+end started_on
+
+private close_watcher(t: &TreeWatch, w: &FsEvent) = w.close(() -> one_closed(t))
+
+private drop_watcher(t: &TreeWatch, node: &Node)
+    if node.watcher.is_some()
+        close_watcher(t, node.watcher.unwrap())
+        node.watcher = None
+
+private drop_watchers(t: &TreeWatch, node: &Node)
+    drop_watcher(t, node)
+
+    for (_, child) in node.children
+        drop_watchers(t, child)
+
+// The last of a closing tree's handles has gone when the count reaches zero. Letting go of the
+// callbacks is what breaks the cycle a callback naming its own tree makes.
+private one_closed(t: &TreeWatch)
+    t.open -= 1
+
+    if t.open == 0
+        val cb = t.on_closed
+
+        t.on_closed = noop
+        t.on_change = noop_tree_change
+        cb()
+
+private noop_tree_change(r: Result[TreeChange, Error]) -> unit = ()
+
+// -- Paths -------------------------------------------------------------------------------------
+
+private joined(dir: string, name: string) -> string = if dir == "" then name else dir + "/" + name
+
+private absolute(t: &TreeWatch, rel: string) -> string =
+    if rel == "" then t.root else if t.root == "/" then "/" + rel else t.root + "/" + rel
+
+// The path does not lead anywhere now, whichever part of it went.
+private is_gone(e: Error) -> bool = e.code == ENOENT || e.code == ENOTDIR

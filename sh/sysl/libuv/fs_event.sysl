@@ -18,7 +18,7 @@
 //
 // **Recursive watching is macOS's and Windows's.** On Linux inotify watches one directory at a
 // time and libuv does not walk the tree, so `FS_EVENT_RECURSIVE` is not honoured there and each
-// subdirectory needs a watcher of its own.
+// subdirectory needs a watcher of its own. `watch_tree` is that, with one behaviour everywhere.
 //
 // **The handle outlives its last name**, as every handle in this package does: dropping it does not
 // stop it, and `close` does -- `stop` too, if the handle is to be started again.

@@ -1,0 +1,818 @@
+module sh.sysl.libuv
+@tests
+
+// Watching a tree, against the real file system.
+//
+// **Each case runs on every backend the machine has**: a watcher per directory everywhere, and one
+// watcher for the whole tree where the platform has that. The assertions are the same for both,
+// which is the claim `watch_tree` makes.
+//
+// A test changes the files, then runs the loop until what it is waiting for has been reported or a
+// limit has passed, and asserts. Where it asserts that something is *not* reported it runs the loop
+// for `QUIET_TREE` first.
+//
+// **The two things that cannot be arranged from outside go through the function that starts a
+// watcher**: running out of watches, and a file made at the exact moment a directory is found but
+// not yet watched, or watched but not yet listed.
+
+import sysl.buf.{Buf, buf}
+
+private val LIMIT_TREE: u64 = 5000
+private val QUIET_TREE: u64 = 900
+
+private struct Told
+    changes: Buf[TreeChange]
+    failures: Buf[Error]
+
+    hear(*self, r: Result[TreeChange, Error]) = r match
+        Ok(change) -> self.changes.push(change)
+        Err(e) -> self.failures.push(e)
+
+    count(*self, path: string, kind: TreeChangeKind) -> int
+        var n = 0
+
+        for c in self.changes
+            if c.path == path && c.kind == kind then n += 1
+        n
+
+    has(*self, path: string, kind: TreeChangeKind) -> bool = self.count(path, kind) > 0
+
+    // Where a change is in the order they came, or past the end if it never did.
+    place(*self, path: string, kind: TreeChangeKind) -> usize
+        for i in 0..<self.changes.len()
+            if self.changes[i].path == path && self.changes[i].kind == kind then return i
+        self.changes.len()
+
+    // How many changes named `path` or anything under it.
+    under(*self, path: string) -> int
+        var n = 0
+
+        for c in self.changes
+            if c.path == path || c.path.starts_with(path + "/") then n += 1
+        n
+
+    failed(*self, code: i32) -> int
+        var n = 0
+
+        for e in self.failures
+            if e.code == code then n += 1
+        n
+
+    clear(*self)
+        self.changes.clear()
+        self.failures.clear()
+
+    // Everything reported, for a failing assertion to say.
+    report(*self) -> string
+        var out = ""
+
+        for c in self.changes
+            out = out + s" ${c.kind}:${c.path}"
+        for e in self.failures
+            out = out + s" $e"
+        out
+end Told
+
+private told() -> &Told = Told(buf(), buf())
+
+private tree_scratch() -> string =
+    realpath_sync(mkdtemp_sync("/tmp/libuv-tree-XXXXXX").expect("a temporary directory")).expect("its path")
+
+private put_file(path: string, bytes: []const u8) = write_file_sync(path, bytes).expect("written")
+
+private make_dir(path: string) = mkdir_sync(path).expect("made")
+
+private remove_all(path: string)
+    if lstat_sync(path).expect("there").is_dir()
+        for e in scandir_sync(path).expect("listed")
+            remove_all(path + "/" + e.name)
+        rmdir_sync(path).expect("removed")
+    else
+        unlink_sync(path).expect("removed")
+
+// Run the loop until `done` answers yes, or `limit` milliseconds have passed.
+private run_until(lp: &Loop, done: &Fn() -> bool, limit: u64 = LIMIT_TREE)
+    val t = timer(lp).expect("a timer")
+    val from = hrtime()
+
+    t.start(0, 10, () ->
+        if done() || hrtime() - from > limit * 1000000
+            t.close()
+            lp.stop()).expect("started")
+    lp.run().expect("the loop ran")
+
+private run_for(lp: &Loop, ms: u64) = run_until(lp, () -> false, ms)
+
+private tree_at_once(dir: string, s: &Told, single: bool) -> &TreeWatch =
+    watch_tree_with(dir, (r) -> s.hear(r), default_loop(), single, start_watcher).expect("watching")
+
+// A tree whose comparison after starting is over, so that what a test sees reported is what an event
+// led to.
+private tree_on(dir: string, s: &Told, single: bool) -> &TreeWatch
+    val t = tree_at_once(dir, s, single)
+
+    if SETTLE_TREE != 0 then run_for(default_loop(), SETTLE_TREE + 200)
+    s.clear()
+    t
+
+// Close the tree, and check that nothing it opened is left on the loop.
+private finish_tree(t: &TreeWatch)
+    t.close()
+    assert(t.is_closing(), "a tree being closed says so")
+    assert(!default_loop().run().expect("the loop ran"), "nothing is left open")
+
+private on_each_backend(f: &Fn(bool) -> unit)
+    f(false)
+    if ONE_WATCHER_PER_TREE then f(true)
+
+// -- What each change is reported as -----------------------------------------------------------
+
+@test("a file made, rewritten and removed is Created, Modified and Removed, at any depth")
+tree_file_life()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+        make_dir(dir + "/a/b")
+
+        val t = tree_on(dir, s, single)
+
+        for name in ["top", "a/mid", "a/b/deep"]
+            put_file(dir + "/" + name, [1])
+            run_until(lp, () -> s.has(name, Created))
+            assert_eq(s.count(name, Created), 1)
+
+            s.clear()
+            put_file(dir + "/" + name, [2, 3])
+            run_until(lp, () -> s.has(name, Modified))
+            assert(s.has(name, Modified), s"$name rewritten; reported:${s.report()}")
+            assert(!s.has(name, Created), s"and not made again; reported:${s.report()}")
+
+            unlink_sync(dir + "/" + name).expect("removed")
+            run_until(lp, () -> s.has(name, Removed))
+            assert_eq(s.count(name, Removed), 1)
+
+        assert_eq(s.failures.len(), 0)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("what is already in the tree is not reported when watching begins")
+tree_existing_is_silent()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+        put_file(dir + "/a/old", [1])
+        run_for(default_loop(), QUIET_TREE)
+
+        val t = tree_at_once(dir, s, single)
+
+        run_for(default_loop(), QUIET_TREE)
+        assert(s.changes.len() == 0, s"nothing changed; reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a change made as soon as watch_tree returns is reported")
+tree_immediate_change()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+
+        val t = tree_at_once(dir, s, single)
+
+        put_file(dir + "/a/quick", [1])
+        run_until(default_loop(), () -> s.has("a/quick", Created))
+        assert_eq(s.count("a/quick", Created), 1)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a file moved over another is Modified, and its own name is Removed")
+tree_atomic_save()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+
+        put_file(dir + "/page", [1])
+        put_file(dir + "/page.tmp", [2])
+
+        val t = tree_on(dir, s, single)
+
+        rename_sync(dir + "/page.tmp", dir + "/page").expect("renamed")
+        run_until(lp, () -> s.has("page", Modified) && s.has("page.tmp", Removed))
+        assert(s.has("page", Modified), s"the saved file changed; reported:${s.report()}")
+        assert(s.has("page.tmp", Removed), s"the other name went; reported:${s.report()}")
+        assert(!s.has("page", Removed), s"the saved name never went; reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir))
+
+// Linux stamps a file with the time of the last clock tick, milliseconds apart, so the two writes here
+// usually leave the same size and the same times, and only the event says there was a second.
+@test("a second write within one clock tick of the first is Modified")
+tree_same_tick()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        put_file(dir + "/f", [0])
+
+        val t = tree_on(dir, s, single)
+
+        for i in 0..<20
+            put_file(dir + "/f", [1])
+            t.refresh()
+            s.clear()
+            put_file(dir + "/f", [2])
+            run_until(default_loop(), () -> s.has("f", Modified), 2000)
+            assert(s.has("f", Modified), s"time $i; reported:${s.report()}")
+
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a change of mode is Modified")
+tree_mode_change()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        put_file(dir + "/f", [1])
+
+        val t = tree_on(dir, s, single)
+
+        chmod_sync(dir + "/f", 256).expect("changed")
+        run_until(default_loop(), () -> s.has("f", Modified))
+        assert(s.has("f", Modified), s"reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a file replaced by a directory of its name is Removed, then Created with what is in it")
+tree_file_becomes_directory()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        put_file(dir + "/x", [1])
+
+        val t = tree_on(dir, s, single)
+
+        unlink_sync(dir + "/x").expect("removed")
+        make_dir(dir + "/x")
+        put_file(dir + "/x/in", [1])
+        run_until(default_loop(), () -> s.has("x/in", Created))
+
+        assert(s.place("x", Removed) < s.place("x", Created), s"reported:${s.report()}")
+        assert(s.changes[s.place("x", Created)].is_dir, "the new x is a directory")
+        assert(!s.changes[s.place("x", Removed)].is_dir, "the old x was not")
+        assert(s.has("x/in", Created), s"reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir))
+
+// -- Directories that appear -------------------------------------------------------------------
+
+@test("directories made and filled at once are reported whole, each directory before its contents")
+tree_filled_at_once()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+        val t = tree_on(dir, s, single)
+
+        make_dir(dir + "/a")
+        make_dir(dir + "/a/b")
+        make_dir(dir + "/a/b/c")
+        put_file(dir + "/a/one", [1])
+        put_file(dir + "/a/b/c/two", [2])
+        run_until(lp, () -> s.has("a/one", Created) && s.has("a/b/c/two", Created))
+
+        for name in ["a", "a/b", "a/b/c", "a/one", "a/b/c/two"]
+            assert(s.count(name, Created) == 1, s"$name once; reported:${s.report()}")
+
+        assert(s.place("a", Created) < s.place("a/b", Created), "a before a/b")
+        assert(s.place("a/b/c", Created) < s.place("a/b/c/two", Created), "a/b/c before its file")
+
+        // And each of them is watched from here on.
+        s.clear()
+        put_file(dir + "/a/b/c/later", [3])
+        run_until(lp, () -> s.has("a/b/c/later", Created))
+        assert(s.has("a/b/c/later", Created), s"reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a file made between finding a directory and watching it, or watching and listing it, is reported once")
+tree_new_directory_race()
+    val lp = default_loop()
+    val dir = tree_scratch()
+    val s = told()
+
+    val start: StartWatcher = (w, path, cb, flags) ->
+        val racing = path.ends_with("/new")
+
+        if racing then put_file(path + "/before", [1])
+
+        val r = w.start(path, cb, flags)
+
+        if racing
+            put_file(path + "/between", [2])
+            make_dir(path + "/sub")
+            put_file(path + "/sub/inner", [3])
+        r
+
+    val t = watch_tree_with(dir, (r) -> s.hear(r), lp, false, start).expect("watching")
+
+    make_dir(dir + "/new")
+    run_until(lp, () -> s.has("new/before", Created) && s.has("new/sub/inner", Created))
+    run_for(lp, QUIET_TREE)
+
+    for name in ["new", "new/before", "new/between", "new/sub", "new/sub/inner"]
+        assert(s.count(name, Created) == 1, s"$name once; reported:${s.report()}")
+
+    finish_tree(t)
+    remove_all(dir)
+
+@test("a directory moved in from outside is Created with everything in it, and watched")
+tree_moved_in()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val away = tree_scratch()
+        val s = told()
+
+        make_dir(away + "/d")
+        make_dir(away + "/d/e")
+        put_file(away + "/d/e/f", [1])
+
+        val t = tree_on(dir, s, single)
+
+        rename_sync(away + "/d", dir + "/d").expect("moved")
+        run_until(lp, () -> s.has("d/e/f", Created))
+        assert(s.has("d", Created) && s.has("d/e", Created) && s.has("d/e/f", Created),
+               s"reported:${s.report()}")
+
+        put_file(dir + "/d/e/g", [2])
+        run_until(lp, () -> s.has("d/e/g", Created))
+        assert(s.has("d/e/g", Created), s"reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir)
+        remove_all(away))
+
+// -- Directories that go -----------------------------------------------------------------------
+
+@test("a directory removed is Removed with everything in it, contents first")
+tree_removed()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+        make_dir(dir + "/a/b")
+        put_file(dir + "/a/b/f", [1])
+
+        val t = tree_on(dir, s, single)
+
+        remove_all(dir + "/a")
+        run_until(default_loop(), () -> s.has("a", Removed))
+
+        for name in ["a", "a/b", "a/b/f"]
+            assert(s.count(name, Removed) == 1, s"$name once; reported:${s.report()}")
+
+        assert(s.place("a/b/f", Removed) < s.place("a/b", Removed), "the file before a/b")
+        assert(s.place("a/b", Removed) < s.place("a", Removed), "a/b before a")
+        assert(s.changes[s.place("a", Removed)].is_dir, "and a was a directory")
+        assert_eq(s.failures.len(), 0)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a directory renamed is Removed under the old name, Created under the new, and watched there")
+tree_renamed()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/old")
+        make_dir(dir + "/old/sub")
+        put_file(dir + "/old/sub/f", [1])
+
+        val t = tree_on(dir, s, single)
+
+        rename_sync(dir + "/old", dir + "/new").expect("renamed")
+        run_until(lp, () -> s.has("old", Removed) && s.has("new/sub/f", Created))
+
+        for name in ["", "/sub", "/sub/f"]
+            assert(s.count("old" + name, Removed) == 1, s"old$name; reported:${s.report()}")
+            assert(s.count("new" + name, Created) == 1, s"new$name; reported:${s.report()}")
+
+        s.clear()
+        put_file(dir + "/new/sub/g", [1])
+        run_until(lp, () -> s.has("new/sub/g", Created))
+        run_for(lp, QUIET_TREE)
+        assert(s.has("new/sub/g", Created), s"reported:${s.report()}")
+        assert_eq(s.under("old"), 0)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a directory moved out of the tree is Removed, and what happens in it is no longer reported")
+tree_moved_out()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val away = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/d")
+        put_file(dir + "/d/f", [1])
+
+        val t = tree_on(dir, s, single)
+
+        rename_sync(dir + "/d", away + "/d").expect("moved")
+        run_until(lp, () -> s.has("d", Removed))
+        assert(s.has("d", Removed) && s.has("d/f", Removed), s"reported:${s.report()}")
+
+        s.clear()
+        put_file(away + "/d/f", [2, 2])
+        put_file(away + "/d/g", [3])
+        run_for(lp, QUIET_TREE)
+        assert(s.changes.len() == 0, s"nothing in the tree changed; reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir)
+        remove_all(away))
+
+@test("a directory removed and made again under its name goes on being watched")
+tree_remade()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/d")
+        put_file(dir + "/d/f", [1])
+
+        val t = tree_on(dir, s, single)
+
+        // Several times over, because a file system that hands the inode number out again does so
+        // only some of the time.
+        for i in 0..<5
+            val name = s"d/g$i"
+
+            remove_all(dir + "/d")
+            make_dir(dir + "/d")
+            put_file(dir + "/" + name, [1])
+            run_until(lp, () -> s.has(name, Created))
+            assert(s.has(name, Created), s"$name; reported:${s.report()}")
+
+            put_file(dir + "/" + name + "-later", [1])
+            run_until(lp, () -> s.has(name + "-later", Created))
+            assert(s.has(name + "-later", Created), s"$name-later; reported:${s.report()}")
+
+        assert(s.has("d/f", Removed), s"what was in the first one went; reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir))
+
+@test("another directory taking a directory's name is a Removed and a Created, and is watched")
+tree_directory_replaced()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val away = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/d")
+        put_file(dir + "/d/both", [1])
+        make_dir(away + "/d")
+        put_file(away + "/d/both", [1])
+
+        val t = tree_on(dir, s, single)
+
+        rename_sync(dir + "/d", away + "/old").expect("moved")
+        rename_sync(away + "/d", dir + "/d").expect("moved")
+        t.refresh()
+
+        for name in ["d", "d/both"]
+            assert(s.count(name, Removed) == 1, s"the old $name went; reported:${s.report()}")
+            assert(s.count(name, Created) == 1, s"the new $name came; reported:${s.report()}")
+        assert(s.place("d", Removed) < s.place("d", Created), s"in that order; reported:${s.report()}")
+
+        put_file(dir + "/d/later", [1])
+        run_until(lp, () -> s.has("d/later", Created))
+        assert(s.has("d/later", Created), s"reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir)
+        remove_all(away))
+
+@test("the watched directory itself going reports everything Removed, then ENOENT once")
+tree_root_removed()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+        put_file(dir + "/a/f", [1])
+
+        val t = tree_on(dir, s, single)
+
+        remove_all(dir)
+        run_until(lp, () -> s.failures.len() > 0)
+        run_for(lp, QUIET_TREE)
+        assert(s.has("a", Removed) && s.has("a/f", Removed), s"reported:${s.report()}")
+        assert(s.failures.len() == 1 && s.failed(ENOENT) == 1, s"reported:${s.report()}")
+
+        // It is over even if the name comes back.
+        s.clear()
+        make_dir(dir)
+        put_file(dir + "/f", [1])
+        t.refresh()
+        run_for(lp, QUIET_TREE)
+        assert(s.changes.len() == 0, s"reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir))
+
+@test("the watched directory being moved away is the same end")
+tree_root_moved()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        put_file(dir + "/f", [1])
+
+        val t = tree_on(dir, s, single)
+
+        rename_sync(dir, dir + "-moved").expect("moved")
+        run_until(default_loop(), () -> s.failures.len() > 0)
+        assert(s.has("f", Removed) && s.failed(ENOENT) == 1, s"reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir + "-moved"))
+
+@test("an entry with the watched directory's own name is an entry like any other")
+tree_entry_named_as_root()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+        val parts = dir.split("/")
+        val base = parts[parts.len - 1]
+        val t = tree_on(dir, s, single)
+
+        make_dir(dir + "/" + base)
+        put_file(dir + "/" + base + "/f", [1])
+        run_until(lp, () -> s.has(base + "/f", Created))
+        assert(s.has(base + "/f", Created), s"reported:${s.report()}")
+
+        remove_all(dir + "/" + base)
+        run_until(lp, () -> s.has(base, Removed))
+        assert(s.has(base, Removed), s"reported:${s.report()}")
+        assert_eq(s.failures.len(), 0)
+        finish_tree(t)
+        remove_all(dir))
+
+// -- Symbolic links ----------------------------------------------------------------------------
+
+@test("a cycle of symbolic links ends, both there at the start and made later")
+tree_link_cycle()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+        symlink_sync("..", dir + "/a/up").expect("linked")
+
+        val t = tree_on(dir, s, single)
+
+        make_dir(dir + "/b")
+        symlink_sync("../a", dir + "/b/a").expect("linked")
+        symlink_sync("../b", dir + "/a/b").expect("linked")
+        run_until(lp, () -> s.has("b/a", Created) && s.has("a/b", Created))
+        put_file(dir + "/a/f", [1])
+        run_until(lp, () -> s.has("a/f", Created))
+        run_for(lp, QUIET_TREE)
+
+        assert(s.count("a/f", Created) == 1, s"under its one real name; reported:${s.report()}")
+        assert(s.under("b/a") == 1 && s.under("a/b") == 1, s"links, and no more; reported:${s.report()}")
+        assert(!s.changes[s.place("b/a", Created)].is_dir, "a link to a directory is not one")
+        assert_eq(s.under("a/up"), 0)
+        assert_eq(s.failures.len(), 0)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a watched path that is itself a link is followed, and paths are relative to it")
+tree_through_a_link()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/real")
+        symlink_sync("real", dir + "/link").expect("linked")
+
+        val t = tree_on(dir + "/link", s, single)
+
+        assert_eq(t.path(), dir + "/real")
+        put_file(dir + "/real/f", [1])
+        run_until(default_loop(), () -> s.has("f", Created))
+        assert(s.has("f", Created), s"reported:${s.report()}")
+        finish_tree(t)
+        remove_all(dir))
+
+// -- Failures ----------------------------------------------------------------------------------
+
+@test("a path that is not there is ENOENT and a file is ENOTDIR, with nothing left open")
+tree_refused()
+    val dir = tree_scratch()
+
+    put_file(dir + "/f", [1])
+    assert_eq(watch_tree(dir + "/none", (r) -> ()).unwrap_err().code, ENOENT)
+    assert_eq(watch_tree(dir + "/f", (r) -> ()).unwrap_err().code, ENOTDIR)
+    assert(!default_loop().run().expect("the loop ran"), "nothing is left open")
+    remove_all(dir)
+
+@test("running out of watches while the tree is first read is the call's error")
+tree_out_of_watches_at_start()
+    val dir = tree_scratch()
+    val s = told()
+    val started = counter()
+
+    make_dir(dir + "/a")
+    make_dir(dir + "/b")
+    make_dir(dir + "/c")
+
+    val start: StartWatcher = (w, path, cb, flags) ->
+        started.n += 1
+        if started.n > 2 then Err(Error(ENOSPC)) else w.start(path, cb, flags)
+
+    assert_eq(watch_tree_with(dir, (r) -> s.hear(r), default_loop(), false, start).unwrap_err().code,
+              ENOSPC)
+    assert_eq(started.n, 3)
+    assert(!default_loop().run().expect("the loop ran"), "the watchers it had made are closed")
+    assert_eq(s.failures.len(), 0)
+    remove_all(dir)
+
+private struct Counter
+    n: int
+
+private counter() -> &Counter = Counter(0)
+
+@test("running out of watches later is an Err once, the rest stays watched, and refresh tries again")
+tree_out_of_watches_later()
+    val lp = default_loop()
+    val dir = tree_scratch()
+    val s = told()
+    val full = counter()
+
+    make_dir(dir + "/kept")
+
+    val start: StartWatcher = (w, path, cb, flags) ->
+        if full.n == 1 then Err(Error(ENOSPC)) else w.start(path, cb, flags)
+
+    val t = watch_tree_with(dir, (r) -> s.hear(r), lp, false, start).expect("watching")
+
+    full.n = 1
+    make_dir(dir + "/new")
+    make_dir(dir + "/new/x")
+    make_dir(dir + "/new/y")
+    run_until(lp, () -> s.failures.len() > 0)
+    assert(s.failed(ENOSPC) >= 1, s"the caller is told; reported:${s.report()}")
+    assert(s.has("new/x", Created) && s.has("new/y", Created), s"reported:${s.report()}")
+
+    // The three directories failed in one look, which is one report.
+    val first = s.failures.len()
+
+    assert(first < 3, s"not one per directory; reported:${s.report()}")
+
+    put_file(dir + "/kept/f", [1])
+    run_until(lp, () -> s.has("kept/f", Created))
+    assert(s.has("kept/f", Created), s"the rest is still watched; reported:${s.report()}")
+
+    full.n = 0
+    put_file(dir + "/new/x/missed", [1])
+    t.refresh()
+    assert_eq(s.count("new/x/missed", Created), 1)
+
+    put_file(dir + "/new/y/seen", [1])
+    run_until(lp, () -> s.has("new/y/seen", Created))
+    assert(s.has("new/y/seen", Created), s"and now it is watched; reported:${s.report()}")
+    finish_tree(t)
+    remove_all(dir)
+
+@test("a directory that may not be read is EACCES")
+tree_unreadable()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+
+        // The superuser may read anything, so there is nothing to refuse. The owner of a directory
+        // this process has just made is who it is running as.
+        if stat_sync(dir).expect("there").uid != 0
+            make_dir(dir + "/shut")
+            chmod_sync(dir + "/shut", 0).expect("shut")
+            assert_eq(watch_tree_with(dir, (r) -> (), lp, single, start_watcher).unwrap_err().code,
+                      EACCES)
+            chmod_sync(dir + "/shut", 448).expect("opened")
+
+            val t = tree_on(dir, s, single)
+
+            mkdir_sync(dir + "/later", 0).expect("made")
+            run_until(lp, () -> s.failures.len() > 0)
+            assert(s.has("later", Created) && s.failed(EACCES) >= 1, s"reported:${s.report()}")
+
+            // Opening it is an event, and it is looked at again.
+            put_file(dir + "/shut/f", [1])
+            chmod_sync(dir + "/later", 448).expect("opened")
+            put_file(dir + "/later/f", [1])
+            run_until(lp, () -> s.has("later/f", Created))
+            assert(s.has("later/f", Created), s"reported:${s.report()}")
+            finish_tree(t)
+        else
+            lp.run().expect("the loop ran")
+
+        remove_all(dir))
+
+// -- Refreshing and closing --------------------------------------------------------------------
+
+@test("refresh reports what differs from the snapshot before it returns, and then nothing")
+tree_refresh()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+        put_file(dir + "/a/gone", [1])
+        put_file(dir + "/a/edited", [1])
+
+        val t = tree_on(dir, s, single)
+
+        unlink_sync(dir + "/a/gone").expect("removed")
+        put_file(dir + "/a/edited", [1, 2])
+        put_file(dir + "/a/made", [1])
+        t.refresh()
+
+        assert_eq(s.changes.len(), 3)
+        assert(s.has("a/gone", Removed) && s.has("a/edited", Modified) && s.has("a/made", Created),
+               s"reported:${s.report()}")
+
+        s.clear()
+        t.refresh()
+        assert_eq(s.changes.len(), 0)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("closing from inside the callback stops the reports there, and its own callback runs once")
+tree_close_inside()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val heard = counter()
+        val closed = counter()
+        val holder: Buf[&TreeWatch] = buf()
+
+        val t = watch_tree_with(dir, (r) ->
+            heard.n += 1
+            holder[0].close(() -> closed.n += 1)
+            holder[0].close(() -> closed.n += 10), lp, single, start_watcher).expect("watching")
+
+        holder.push(t)
+        make_dir(dir + "/a")
+        put_file(dir + "/a/f", [1])
+        put_file(dir + "/b", [1])
+        run_until(lp, () -> closed.n > 0)
+        run_for(lp, QUIET_TREE)
+
+        assert_eq(heard.n, 1)
+        assert_eq(closed.n, 1)
+        t.refresh()
+        assert_eq(heard.n, 1)
+        assert(!lp.run().expect("the loop ran"), "nothing is left open")
+        remove_all(dir))
+
+private struct Marker
+    drops: &Counter
+
+impl Drop for Marker
+    drop(*self) = self.drops.n += 1
+
+private marked_tree(dir: string, drops: &Counter, single: bool)
+    val m: &Marker = Marker(drops)
+    val holder: Buf[&TreeWatch] = buf()
+
+    // The callback names its own tree, which is the cycle `close` has to break.
+    holder.push(watch_tree_with(dir, (r) ->
+        if m.drops.n > 100 then holder[0].refresh(), default_loop(), single, start_watcher).expect("watching"))
+    holder[0].close()
+
+@test("closing lets go of the callback and all it holds")
+tree_close_frees()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val drops = counter()
+
+        make_dir(dir + "/a")
+        marked_tree(dir, drops, single)
+        assert_eq(drops.n, 0)
+        assert(!default_loop().run().expect("the loop ran"), "nothing is left open")
+        assert_eq(drops.n, 1)
+        remove_all(dir))

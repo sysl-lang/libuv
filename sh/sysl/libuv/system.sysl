@@ -89,9 +89,13 @@ free_memory() -> u64 = c.get_free_memory()
 /** Memory the machine has at all, in bytes. */
 total_memory() -> u64 = c.get_total_memory()
 
-/** What this process is actually allowed, which is the cgroup's limit in a container and `0` where
- * there is no limit. **This is the number a program in a container should size its caches by**, and
- * `total_memory` is the one that misleads there.
+/** What this process is actually allowed, which is the cgroup's limit in a container. **This is the
+ * number a program in a container should size its caches by**, and `total_memory` is the one that
+ * misleads there.
+ *
+ * **No limit is `0` or `u64`'s largest value**, by platform: macOS answers `0`, and Linux answers the
+ * largest value for a cgroup that says `max`. An answer that is `0` or above `total_memory` is no
+ * limit.
  */
 constrained_memory() -> u64 = c.get_constrained_memory()
 

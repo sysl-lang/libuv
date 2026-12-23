@@ -8,9 +8,8 @@ module sh.sysl.libuv
 // platform has had time to report. What it then asserts is what was collected in between -- so a
 // test that sees nothing still ends, and fails on its assertions rather than hanging the suite.
 //
-// **The recursive case asserts macOS's behaviour.** FSEvents reports a subdirectory's entries as
-// `sub/name`; on Linux inotify does not see into a subdirectory at all, and no Linux machine runs
-// this suite, so that half is documented rather than tested.
+// **The recursive case asserts what each platform does.** FSEvents reports a subdirectory's entries as
+// `sub/name`; on Linux inotify does not see into a subdirectory at all.
 
 import sysl.buf.{Buf, buf}
 
@@ -146,7 +145,7 @@ fs_event_bits()
 
 // -- Recursive, and not ------------------------------------------------------------------------
 
-@test("a recursive watcher sees into a subdirectory, and a plain one does not")
+@test("a recursive watcher sees into a subdirectory where the platform can, and a plain one does not")
 fs_event_recursive()
     val lp = default_loop()
     val dir = fs_event_scratch()
@@ -164,7 +163,8 @@ fs_event_recursive()
         p.close())
     lp.run().expect("the loop ran")
 
-    assert(deep.bits_for("sub/inner") != 0, "the recursive watcher names the file under sub/")
+    assert((deep.bits_for("sub/inner") != 0) == ONE_WATCHER_PER_TREE,
+           s"named under sub/ on macOS and not on Linux; reported:${deep.report()}")
     assert_eq(flat.bits_for("sub/inner"), 0)
     assert_eq(deep.failures, 0)
 

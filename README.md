@@ -7,7 +7,7 @@ child processes, name resolution and a file system that does not block.
 
 ```
 dependencies {
-  libuv { git = "github.com/sysl-lang/libuv", version = "0.1.24" }
+  libuv { git = "github.com/sysl-lang/libuv", version = "0.1.25" }
 }
 ```
 
@@ -175,6 +175,7 @@ failure writes. The codes worth acting on are named in `constants.sysl`.
 | **wake-ups** | `notifier` — the one handle another thread may touch; `waker`, which is the `send` on its own as a value |
 | **signals** | `signal`, `start`, `start_once`, `kill`, `ignore_sigpipe` |
 | **file system events** | `watch`, `fs_event`, `start` (with `FS_EVENT_RECURSIVE`), `stop`, `path`; `FsChange` with `filename`, `renamed`, `changed` |
+| **a directory tree** | `watch_tree`, `refresh`, `path`, `close`, `is_closing`; `TreeChange` with `path`, `kind`, `is_dir`; `Created`, `Removed`, `Modified` |
 | **streams** | `read_start` (one read buffer per thread, so a waiting reader holds none), `write`, `try_write`, `shutdown`, `listen`, back-pressure |
 | **TCP** | `tcp`, `bind` (with `TCP_IPV6ONLY` and `TCP_REUSEPORT`), `listen`, `accept`, `connect`, `nodelay`, `keepalive`, `sockname` |
 | **pipes** | `pipe`, `pipe_pair`, `socket_pair`, Unix domain sockets, and `write_handle` / `pending_count` / `pending_type` / `accept_pending` for passing a handle |
@@ -461,12 +462,53 @@ the file system again rather than trust the event to say what is there.
 
 **Recursive watching is macOS's and Windows's.** On Linux inotify watches one directory at a time and
 libuv does not walk the tree, so `FS_EVENT_RECURSIVE` is not honoured there and each subdirectory
-needs a watcher of its own. The suite's recursive case asserts macOS's behaviour and has not been
-run on Linux. `FS_EVENT_WATCH_ENTRY` and `FS_EVENT_STAT` are named, and libuv documents both as not
-implemented yet.
+needs a watcher of its own — which is what `watch_tree`, below, does. `FS_EVENT_WATCH_ENTRY` and
+`FS_EVENT_STAT` are named, and libuv documents both as not implemented yet.
 
 **Dropping the last name for a watcher does not stop it**, as for every handle here (see above): the
 loop holds it until `close`.
+
+### A whole tree, the same on macOS and Linux
+
+`watch_tree` watches a directory and everything under it, and means the same thing on both systems:
+
+```sysl
+val w = watch_tree("site", (r) -> r match
+    Ok(change) -> rebuild(change.path)                  // "posts/first.md", relative to "site"
+    Err(e) -> print(s"not all of it is watched: $e"))?
+
+w.close()
+```
+
+Each `TreeChange` has a `path`, a `kind` — `Created`, `Removed` or `Modified` — and `is_dir`. It
+keeps a snapshot of the tree and takes an event only as a reason to look at one place again, so the
+kinds come from comparing the files and not from the platform's flags. Underneath, macOS has one
+FSEvents watcher for the tree and every other system has a watcher per directory. The tree is read
+when watching begins, on the loop's thread, and a record is kept in memory for every name in it.
+
+- **What is made in a new directory is not missed.** A directory is watched first and listed second,
+  so a file made before its watcher existed is in the listing. It is reported once.
+- **A directory that goes** is `Removed` with everything that was in it, contents first. A rename is
+  a `Removed` and a `Created`, for the directory and for all it holds.
+- **Symbolic links are not followed**, so a cycle is harmless and a change to a link's target is not
+  reported. The path given to `watch_tree` may itself be a link.
+- **Running out of watches is an `Err`**: `ENOSPC`, from the call if it happens while the tree is
+  first read, and in the callback if a later directory cannot be watched. The rest stays watched, and
+  the directory is tried again when something happens to it or on `refresh()`. `EACCES` and `EMFILE`
+  arrive the same way.
+- **The watched directory itself going** is `Removed` for everything in it and then one `ENOENT`,
+  after which there is nothing more to hear and the tree is only to be closed.
+- **A change may be reported more than once**, and one undone before it was looked at not at all. A
+  program that rebuilds still wants to debounce.
+
+**The kernel's queue of events can overflow, and libuv does not say so** on either system.
+`refresh()` compares the whole tree with the snapshot and reports what differs before it returns,
+which is what a program calls after a burst it does not trust. On macOS libuv also rebuilds its one
+FSEvents stream whenever any directory watcher on the loop is started or closed, and what happens in
+that moment is lost; a tree compares itself again half a second after starting for that reason, but
+cannot know of a watcher somebody else starts on the same loop.
+
+A name that is not UTF-8 is left out, with whatever is under it.
 
 ## Child processes
 
@@ -549,10 +591,11 @@ says so rather than letting it fail at the link with a message naming `uv_run`.
 sysl test .
 ```
 
-**A hundred and seventy-three of them, over nine files, and every public entry point but one is exercised
-by one.** The one is `Tty.winsize`, which needs a terminal with a slave attached — on a pty *master*
-macOS refuses it and Linux allows it, so a test either way would pin a platform rather than this
-binding, and a test runner has no controlling terminal to use instead. It says so at the site.
+**Two hundred and two of them, over ten files, and every public entry point but one is exercised by
+one.** They pass on macOS and on Linux. The one is `Tty.winsize`, which needs a terminal with a slave
+attached — on a pty *master* macOS refuses it and Linux allows it, so a test either way would pin a
+platform rather than this binding, and a test runner has no controlling terminal to use instead. It
+says so at the site.
 
 **The whole raw layer is exercised too**, which is a separate file: a declaration nothing calls is a
 declaration nothing checks, and a signature that disagrees with `uv.h` links perfectly and corrupts
@@ -615,6 +658,12 @@ was given with an environment it was given. The file system watcher is tested ag
 in a temporary directory: a creation, a modification and a rename each with its bits and its name, a
 recursive watch seeing into a subdirectory where a plain one does not, `stop` and `close` silencing
 it, and a missing path refused as `ENOENT`.
+
+**Each `watch_tree` case runs on every backend the machine has**: a watcher per directory on both
+systems, and FSEvents over the whole tree on macOS as well, with the same assertions. Two things go
+through the function that starts a watcher, since nothing outside can arrange them: files made at the
+moment between a directory being found, watched and listed, and a watch being refused. The refusal
+has also been seen for real, by using up `fs.inotify.max_user_watches` on Linux.
 
 **Seven things here were wrong until a test said so**, which is the argument for writing them:
 `again` refuses only a timer that was never started rather than one with no interval; `due_in` still

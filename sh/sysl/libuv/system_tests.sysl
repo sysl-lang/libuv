@@ -65,12 +65,13 @@ memory()
     assert(resident_memory().expect("rss") > 0, "this process is using some")
     assert(u64(resident_memory().expect("rss")) < total_memory(), "and not all of it")
 
-    // `constrained_memory` is the cgroup's limit and is `0` where there is none, which is what an
-    // ordinary machine reports. **That zero is why `total_memory` is the wrong number to size a
-    // cache by in a container and the right one outside**, and a program has to read both.
+    // `constrained_memory` is the cgroup's limit, and where there is none it is `0` or, for a Linux
+    // cgroup that says `max`, the largest value. **That is why `total_memory` is the wrong number to
+    // size a cache by in a container and the right one outside**, and a program has to read both.
     val limit = constrained_memory()
 
-    assert(limit == 0 || limit <= total_memory(), "a limit, where there is one, is within the machine")
+    assert(limit == 0 || limit <= total_memory() || limit == 0xFFFFFFFFFFFFFFFF,
+           "a limit, where there is one, is within the machine")
     assert(available_memory() > 0, "and something is available")
 
 @test("the machine says how many threads are worth running")
