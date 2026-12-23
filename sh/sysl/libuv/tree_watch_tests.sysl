@@ -504,6 +504,14 @@ tree_directory_replaced()
         remove_all(dir)
         remove_all(away))
 
+// On macOS a libuv older than 1.49 discards what FSEvents says of the watched directory itself, so
+// there its going is reported by the `refresh` that `watch_tree` documents.
+private hear_of_the_root(t: &TreeWatch)
+#if macos
+    if version() < 0x013100 then t.refresh()
+#endif
+    ()
+
 @test("the watched directory itself going reports everything Removed, then ENOENT once")
 tree_root_removed()
     on_each_backend((single) ->
@@ -517,6 +525,7 @@ tree_root_removed()
         val t = tree_on(dir, s, single)
 
         remove_all(dir)
+        hear_of_the_root(t)
         run_until(lp, () -> s.failures.len() > 0)
         run_for(lp, QUIET_TREE)
         assert(s.has("a", Removed) && s.has("a/f", Removed), s"reported:${s.report()}")
@@ -543,6 +552,7 @@ tree_root_moved()
         val t = tree_on(dir, s, single)
 
         rename_sync(dir, dir + "-moved").expect("moved")
+        hear_of_the_root(t)
         run_until(default_loop(), () -> s.failures.len() > 0)
         assert(s.has("f", Removed) && s.failed(ENOENT) == 1, s"reported:${s.report()}")
         finish_tree(t)

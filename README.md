@@ -579,13 +579,17 @@ sudo pacman -S libuv           # Arch
 ```
 
 **libuv 1.48 or newer**, which is what Ubuntu 24.04 has. An older one is refused by the build, with a
-message that names the version. Two things need a newer one than that and answer with an error on
+message that names the version. Two things need a newer one and answer with an error on
 1.48, so a program that does not use them loses nothing:
 
 | | needs | on an older libuv |
 |---|---|---|
 | `TCP_REUSEPORT` | libuv 1.49 | `bind` answers `ENOTSUP` |
 | `set_thread_name`, `Thread.name` | libuv 1.50 | `ENOSYS` |
+
+On macOS alone, `watch_tree` needs libuv 1.49 to hear that the watched directory itself has gone. An
+older one discards that event, and the `ENOENT` comes from the next `refresh()`. Homebrew's libuv is
+newer than that.
 
 The build needs no flags: `libuv.pc` is installed beside the library everywhere it ships, and the
 manifest's `pkg_config` requirement asks for it. `--include-path libuv=<dir>` and `--link-path <dir>`

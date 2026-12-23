@@ -200,7 +200,8 @@ end TreeWatch
  * `ENOSPC` is Linux's limit on watches (`fs.inotify.max_user_watches`), `EMFILE` a limit on
  * descriptors, `EACCES` a directory that may not be read. `ENOENT` is the end: the watched directory
  * itself went, everything in it has been reported as `Removed`, and nothing more will be. The tree
- * is still to be closed.
+ * is still to be closed. On macOS a libuv older than 1.49 discards the event that says so, and there
+ * the end is reported by the next `refresh`.
  *
  * The same failures while the tree is first read are an `Err` from this call, and so are a path that
  * is not there (`ENOENT`) and one that is not a directory (`ENOTDIR`). Nothing is left watching.
