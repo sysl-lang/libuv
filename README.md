@@ -625,7 +625,7 @@ that the loop owns it, and `close` dropping that is what the whole design rests 
 request, which has no close and releases itself when it reports instead — but a refcount
 is not something a program can ask about, so a `finish_close` missing one line would leak every
 handle a program ever opened with every other test still green. `closing_frees` churns ten thousand
-of each handle type per round and asserts resident memory stops growing once the allocator has
+of each handle type per round and asserts the C heap stops growing once the allocator has
 settled. Removing one line from any single `finish_close` turns it red; that was checked against
 three of them.
 
@@ -650,9 +650,8 @@ resolver's answer, which points at a `sockaddr_in` of sixteen bytes in an alloca
 size, so every lookup read 112 bytes past the end of it. The suite was green before and after, because
 the extra bytes went into a value nothing reads — `ai_addrlen` is what the copy is bounded by now.
 
-**`closing_frees` fails under the sanitizer and only under it.** It asserts that resident memory stops
-growing, and ASan gives every block a redzone and holds freed ones in a quarantine, so RSS grows
-whatever the reference counting does. Read that test's answer from a run without the flag.
+**`closing_frees` is left out of a sanitizer build.** It asserts that the C heap stops growing, and
+ASan replaces the allocator that answers. Read that test's answer from a run without the flag.
 
 **`Loop.fork` is tested by actually forking**, which took two attempts worth recording: the first
 version passed with the call under test taken out, because a loop carrying only a timer does not
