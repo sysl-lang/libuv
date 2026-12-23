@@ -59,7 +59,7 @@ struct Tcp
      *     server.bind(ip4("0.0.0.0", 8080)?, TCP_REUSEPORT)?
      *
      * **`TCP_REUSEPORT` answers `ENOTSUP` where the kernel does not distribute**, which includes
-     * macOS -- so it is a failure to handle rather than a flag to set unconditionally. A server that
+     * macOS, and with a libuv older than 1.49, which does not have it -- so it is a failure to handle rather than a flag to set unconditionally. A server that
      * wants the port either way binds without it when the first attempt is refused, and one that
      * needs the load balancing reports that it cannot have it. `constants.sysl` has the platform list
      * and says why macOS is refused rather than merely absent.

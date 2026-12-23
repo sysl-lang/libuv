@@ -10,6 +10,32 @@
 #include <malloc.h>
 #endif
 
+int sysl_uv_tcp_bind(uv_tcp_t *handle, const struct sockaddr *addr, unsigned int flags) {
+  if ((flags & SYSL_UV_TCP_REUSEPORT) != 0 && uv_version() < 0x013100) return UV_ENOTSUP;
+
+  return uv_tcp_bind(handle, addr, flags);
+}
+
+int sysl_uv_thread_setname(const char *name) {
+#if UV_VERSION_HEX >= 0x013200
+  return uv_thread_setname(name);
+#else
+  (void)name;
+  return UV_ENOSYS;
+#endif
+}
+
+int sysl_uv_thread_getname(uv_thread_t *tid, char *name, size_t size) {
+#if UV_VERSION_HEX >= 0x013200
+  return uv_thread_getname(tid, name, size);
+#else
+  (void)tid;
+  (void)name;
+  (void)size;
+  return UV_ENOSYS;
+#endif
+}
+
 void sysl_uv_buf_set(uv_buf_t *buf, char *base, size_t len) {
   buf->base = base;
   buf->len = len;

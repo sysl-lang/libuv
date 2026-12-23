@@ -89,7 +89,9 @@ thread_names_itself()
     val go = semaphore().expect("another")
 
     val t = thread(() ->
-        set_thread_name("libuv-test").expect("the thread named itself")
+        set_thread_name("libuv-test") match
+            Ok(_) -> s.matched.store(1)
+            Err(e) -> if e.code == ENOSYS then s.matched.store(2)
         named.post()
         go.wait()).expect("the thread started")
 
@@ -100,9 +102,13 @@ thread_names_itself()
     go.post()
     t.join().expect("joined")
 
-    name match
-        Ok(n) -> assert_eq(n, "libuv-test")
-        Err(e) -> assert_eq(e.code, ENOSYS, "a platform with no thread names says so")
+    // A libuv older than 1.50 has neither call. Both sides say so, and neither claims to have done it.
+    if version() < 0x013200
+        assert_eq(s.matched.load(), 2, "naming a thread is refused")
+        assert_eq(name.unwrap_err(), Error(ENOSYS))
+    else
+        assert_eq(s.matched.load(), 1, "the thread named itself")
+        assert_eq(name.expect("a name"), "libuv-test")
 
 // -- The lock --------------------------------------------------------------------------------------
 

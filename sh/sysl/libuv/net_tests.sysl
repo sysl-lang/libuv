@@ -668,10 +668,63 @@ bind_with_reuseport()
     lp.run().expect("the loop drained")
 end bind_with_reuseport
 
+// Which of the two answers above is right is known wherever the platform and the libuv are, and a
+// refusal where the flag works is as wrong as a bind without it.
+@test("REUSEPORT is refused by a libuv older than the flag, and works on Linux with a newer one")
+reuseport_by_version()
+    val lp = new_loop().expect("a loop")
+    val sock = tcp(lp).expect("a socket")
+    val bound = sock.bind(ip4("127.0.0.1", 0).expect("an address"), TCP_REUSEPORT)
+
+    if version() < 0x013100 then assert_eq(bound, Err(Error(ENOTSUP)))
+
+#if linux
+    if version() >= 0x013100 then bound.expect("Linux shares a port")
+#endif
+
+    sock.close()
+    lp.run().expect("the loop drained")
+
+@test("REUSEPORT among other flags gets the answer it gets alone")
+reuseport_with_another_flag()
+    // The refusal reads one bit of the flags, so a second one beside it must not hide it.
+    val lp = new_loop().expect("a loop")
+    val alone = tcp(lp).expect("a socket")
+    val both = tcp(lp).expect("a socket")
+    val any = ip6("::1", 0).expect("an address")
+
+    val a = alone.bind(any, TCP_REUSEPORT)
+    val b = both.bind(any, TCP_REUSEPORT | TCP_IPV6ONLY)
+
+    assert_eq(a.is_err(), b.is_err())
+
+    if a.is_err() then assert_eq(b.unwrap_err(), a.unwrap_err())
+
+    alone.close()
+    both.close()
+    lp.run().expect("the loop drained")
+
+@test("a socket refused REUSEPORT binds without it")
+bind_after_a_refusal()
+    // The way on that `bind` documents for a server that wants the port either way: a refusal leaves
+    // the socket as it was.
+    val lp = new_loop().expect("a loop")
+    val sock = tcp(lp).expect("a socket")
+    val where = ip4("127.0.0.1", 0).expect("an address")
+
+    if sock.bind(where, TCP_REUSEPORT).is_err() then sock.bind(where).expect("bound without it")
+
+    sock.listen(4, () -> ()).expect("listening")
+    assert(sock.sockname().expect("an address").port() != 0, "the port is real")
+
+    sock.close()
+    lp.run().expect("the loop drained")
+
 @test("the flags are the numbers libuv's own header gives them")
 bind_flag_values()
-    // A `c const` is read from the header, so this is not transcription -- what it pins is that the
-    // two flags are distinct and combinable, which is what a caller passing `a | b` depends on.
+    // `TCP_REUSEPORT` is written down where the header is too old to have it, so this pins that it is
+    // the same number with every libuv. It also pins that the two flags are distinct and combinable,
+    // which is what a caller passing `a | b` depends on.
     assert_eq(TCP_IPV6ONLY, 1)
     assert_eq(TCP_REUSEPORT, 2)
     assert_eq(TCP_IPV6ONLY | TCP_REUSEPORT, 3)

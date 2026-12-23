@@ -18,9 +18,11 @@
 // remembered. The other one has to be **pleasant**, which is a different question and would
 // otherwise be answered in the same breath.
 //
-// **The shim is three shapes and nothing else** — a struct whose field order is the platform's
+// **The shim is mostly three shapes** — a struct whose field order is the platform's
 // rather than libuv's, a struct libuv declares with a union in it, and `uv_buf_t`, which is
-// declared one way round on Unix and the other on Windows. `shim.h` says why each one is there.
+// declared one way round on Unix and the other on Windows. Beside them are the calls whose signature
+// sysl cannot spell, and the three that need a libuv newer than the oldest this package takes, which
+// answer with an error where they cannot do what was asked. `shim.h` says why each one is there.
 
 module sh.sysl.libuv.c
 @link("uv")
@@ -242,8 +244,8 @@ extern "sysl_uv_thread_create_ex" thread_create_ex(tid: *ThreadId, flags: u32, s
 extern "uv_thread_join" thread_join(tid: *ThreadId) -> i32
 extern "uv_thread_equal" thread_equal(a: *const ThreadId, b: *const ThreadId) -> i32
 extern "sysl_uv_thread_self" thread_self(out: *ThreadId)
-extern "uv_thread_setname" thread_setname(name: *const u8) -> i32
-extern "uv_thread_getname" thread_getname(tid: *ThreadId, name: *u8, size: usize) -> i32
+extern "sysl_uv_thread_setname" thread_setname(name: *const u8) -> i32
+extern "sysl_uv_thread_getname" thread_getname(tid: *ThreadId, name: *u8, size: usize) -> i32
 
 extern "uv_mutex_init" mutex_init(m: *Mutex) -> i32
 extern "uv_mutex_init_recursive" mutex_init_recursive(m: *Mutex) -> i32
@@ -370,7 +372,7 @@ extern "uv_tcp_open" tcp_open(h: *Tcp, sock: i32) -> i32
 extern "uv_tcp_nodelay" tcp_nodelay(h: *Tcp, enable: i32) -> i32
 extern "uv_tcp_keepalive" tcp_keepalive(h: *Tcp, enable: i32, delay: u32) -> i32
 extern "uv_tcp_simultaneous_accepts" tcp_simultaneous_accepts(h: *Tcp, enable: i32) -> i32
-extern "uv_tcp_bind" tcp_bind(h: *Tcp, addr: *const SockAddr, flags: u32) -> i32
+extern "sysl_uv_tcp_bind" tcp_bind(h: *Tcp, addr: *const SockAddr, flags: u32) -> i32
 extern "uv_tcp_connect" tcp_connect(req: *Connect, h: *Tcp, addr: *const SockAddr,
                                     cb: *extern(*Connect, i32) -> unit) -> i32
 extern "uv_tcp_getsockname" tcp_getsockname(h: *const Tcp, name: *SockAddr, namelen: *i32) -> i32

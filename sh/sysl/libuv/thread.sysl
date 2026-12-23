@@ -89,6 +89,9 @@ current_thread() -> ThreadId
  * The limit is the platform's -- fifteen characters on Linux, longer here -- and libuv truncates
  * rather than refusing. It names *this* thread, so a thread that wants a name gives itself one at
  * the top of its body.
+ *
+ * `ENOSYS` where the platform has no such thing, and with a libuv older than 1.50, which cannot do
+ * it.
  */
 set_thread_name(name: string) -> Result[unit, Error]
     val n = cstring(name)
@@ -154,7 +157,8 @@ struct Thread
 
     /** The name the thread gave itself, or the platform's default for one that gave itself none.
      *
-     * `ENOSYS` where the platform has no such thing.
+     * `ENOSYS` where the platform has no such thing, and with a libuv older than 1.50, which cannot
+     * ask.
      */
     name(*self) -> Result[string, Error]
         var buf: [256]u8 = [0; 256]

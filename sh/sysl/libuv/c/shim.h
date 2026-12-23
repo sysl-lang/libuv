@@ -5,7 +5,8 @@
  * (`uv_stdio_container_t`), and `uv_buf_t`, whose two fields are declared in one order on Unix and
  * the other on Windows.
  *
- * Beside them are the few calls whose SIGNATURE sysl cannot spell: a variadic one
+ * Beside them are the few calls that came with a libuv newer than the oldest this package takes, and
+ * the few whose SIGNATURE sysl cannot spell: a variadic one
  * (`uv_loop_configure`), one that answers with a platform type by value (`uv_thread_self`), and one
  * whose options struct is positional (`uv_thread_create_ex`).  Everything else in this binding is an
  * `extern` over libuv's own symbol.
@@ -24,6 +25,32 @@
 #include <netinet/in.h>
 #include <stddef.h>
 #include <sys/socket.h>
+
+/* The oldest libuv this package builds with.  Said here, because every build reads this header, so that
+ * an older one is refused by name rather than by whichever identifier it happens to lack. */
+#if UV_VERSION_HEX < 0x013000
+#error "sh.sysl.libuv needs libuv 1.48 or newer"
+#endif
+
+/* `UV_TCP_REUSEPORT`, which came with libuv 1.49.  It is an enumerator, so `#ifdef` cannot ask for it
+ * and the version has to.  Where the header lacks it this is the number libuv gave it, which no older
+ * libuv uses for anything else. */
+#if UV_VERSION_HEX >= 0x013100
+#define SYSL_UV_TCP_REUSEPORT UV_TCP_REUSEPORT
+#else
+#define SYSL_UV_TCP_REUSEPORT 2
+#endif
+
+/* `uv_tcp_bind`, answering `UV_ENOTSUP` for `UV_TCP_REUSEPORT` where the libuv in use predates it.
+ * That libuv ignores a flag it does not know, so it would bind the port without sharing it and report
+ * success.  The question is put to the library that is linked, which a shared library lets be older
+ * than the headers. */
+int sysl_uv_tcp_bind(uv_tcp_t *handle, const struct sockaddr *addr, unsigned int flags);
+
+/* `uv_thread_setname` and `uv_thread_getname`, which came with libuv 1.50.  Built against an older one
+ * they answer `UV_ENOSYS`, which is libuv's own answer on a platform that has no thread names. */
+int sysl_uv_thread_setname(const char *name);
+int sysl_uv_thread_getname(uv_thread_t *tid, char *name, size_t size);
 
 /* `uv_buf_t` — `{ char *base; size_t len; }` on Unix and the two the other way round on Windows,
  * which is why nothing above reads it as a sysl struct.  `uv_buf_init` returns one by value and

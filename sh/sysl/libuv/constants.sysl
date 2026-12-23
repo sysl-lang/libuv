@@ -23,6 +23,7 @@
 module sh.sysl.libuv
 
 @include("uv.h")
+@include("c/shim.h")
 @include("<netdb.h>")
 @include("<signal.h>")
 @include("<sys/socket.h>")
@@ -199,11 +200,12 @@ c const
 // every connection to the *last* socket bound, which is not load balancing and is a trap for anybody
 // who tested on a Mac and shipped to Linux.
 //
-// **It needs libuv 1.49 or newer**, which is where the flag was added. An older libuv fails to
-// compile this file, naming the identifier.
+// **libuv 1.48 answers `ENOTSUP` too, on every platform**, because the flag came with 1.49. That libuv
+// ignores a flag it does not know, so `bind` refuses it before libuv is asked: the port is never taken
+// without the sharing that was asked for.
 c const
     TCP_IPV6ONLY: u32 = "UV_TCP_IPV6ONLY"
-    TCP_REUSEPORT: u32 = "UV_TCP_REUSEPORT"
+    TCP_REUSEPORT: u32 = "SYSL_UV_TCP_REUSEPORT"
 
 // ## Readable and writable
 //

@@ -7,7 +7,7 @@ child processes, name resolution and a file system that does not block.
 
 ```
 dependencies {
-  libuv { git = "github.com/sysl-lang/libuv", version = "0.1.25" }
+  libuv { git = "github.com/sysl-lang/libuv", version = "0.1.26" }
 }
 ```
 
@@ -119,7 +119,7 @@ and would otherwise be answered in the same breath.
 
 ### The shim is three shapes, and a few signatures
 
-`sh/sysl/libuv/c/shim.c` is fifty lines. Most of them are one of the three things C can reach and
+Most of `sh/sysl/libuv/c/shim.c` is one of the three things C can reach and
 sysl cannot:
 
 | | why |
@@ -132,6 +132,10 @@ The rest are the calls whose **signature** has no sysl spelling: `uv_loop_config
 variadic; `uv_thread_self`, which answers with a platform type by value; and `uv_thread_create_ex`,
 whose options struct is positional — its stack size is read only when the flag asking for it is set.
 Beside them is `confstr(_CS_PATH)`, the system's default search path, which a macro names.
+
+Three more are there for libuv 1.48, which is older than what they ask for: `uv_tcp_bind`, which
+refuses a `TCP_REUSEPORT` that libuv would ignore, and `uv_thread_setname` and `uv_thread_getname`,
+which that libuv does not have.
 
 Sizes are not answered there: a `c const` block measures `sizeof` for the target being built for,
 which is the same answer with nothing to keep in step. `tests.sysl` checks each measured size against
@@ -221,7 +225,8 @@ every connection to the *last* socket bound, which is not load balancing — so 
 a Mac and shipped to Linux would have been silently wrong about what it had. A server that wants the
 port either way binds again without the flag when the first attempt is refused.
 
-It needs libuv 1.49 or newer, which is where the flag was added.
+**It answers `ENOTSUP` with libuv 1.48 as well**, on every platform, because the flag came with 1.49.
+That libuv would ignore it and bind the port unshared, so the binding refuses it first.
 
 ## One listener, several processes — passing a handle
 
@@ -573,9 +578,14 @@ sudo apt install libuv1-dev    # Debian / Ubuntu
 sudo pacman -S libuv           # Arch
 ```
 
-**libuv 1.49 or newer**, which is where `UV_TCP_REUSEPORT` was added. An older one fails to compile
-`constants.sysl`, naming that identifier — which reads as a defect in this package and is a libuv
-that predates the flag.
+**libuv 1.48 or newer**, which is what Ubuntu 24.04 has. An older one is refused by the build, with a
+message that names the version. Two things need a newer one than that and answer with an error on
+1.48, so a program that does not use them loses nothing:
+
+| | needs | on an older libuv |
+|---|---|---|
+| `TCP_REUSEPORT` | libuv 1.49 | `bind` answers `ENOTSUP` |
+| `set_thread_name`, `Thread.name` | libuv 1.50 | `ENOSYS` |
 
 The build needs no flags: `libuv.pc` is installed beside the library everywhere it ships, and the
 manifest's `pkg_config` requirement asks for it. `--include-path libuv=<dir>` and `--link-path <dir>`
@@ -591,8 +601,9 @@ says so rather than letting it fail at the link with a message naming `uv_run`.
 sysl test .
 ```
 
-**Two hundred and two of them, over ten files, and every public entry point but one is exercised by
-one.** They pass on macOS and on Linux. The one is `Tty.winsize`, which needs a terminal with a slave
+**Two hundred and five of them, over ten files, and every public entry point but one is exercised by
+one.** They pass on macOS and on Linux, and CI runs them with libuv
+1.48 as well as with a current one. The one is `Tty.winsize`, which needs a terminal with a slave
 attached — on a pty *master* macOS refuses it and Linux allows it, so a test either way would pin a
 platform rather than this binding, and a test runner has no controlling terminal to use instead. It
 says so at the site.

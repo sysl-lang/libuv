@@ -1,0 +1,84 @@
+name: CI
+
+# The suite, on each libuv the package says it takes: the oldest, which Ubuntu 24.04 has, and newer
+# ones on Linux and macOS.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SYSL_VERSION: 0.23.0
+
+jobs:
+  test:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The checksums are written here, and not read from the release, so that a tarball that was
+        # replaced is refused. `libuv` is the version a runner has to have, where that matters.
+        include:
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            sum: e1ede641a88e2c98662cdf29201e71442c510d03eee549c8be91766be419c6ad
+            libuv: '1.48'
+          - runner: ubuntu-26.04-arm
+            target: linux-arm64
+            sum: e1ede641a88e2c98662cdf29201e71442c510d03eee549c8be91766be419c6ad
+          - runner: macos-15
+            target: darwin-arm64
+            sum: 0f0b299234a3d09d7aa271a41d1fb87644c025b70dda6332194796b4038d7eb8
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install libuv and the tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang llvm pkg-config libuv1-dev
+
+      - name: Install libuv and the tools (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install --quiet libuv llvm pkgconf
+
+      # Without this the runner could move to a newer libuv, and the oldest would no longer be tried.
+      - name: Check the version of libuv
+        env:
+          WANTED: ${{ matrix.libuv }}
+        run: |
+          found=$(pkg-config --modversion libuv)
+          echo "libuv $found"
+          case "$found" in
+            "$WANTED"*) ;;
+            *) echo "::error::this job is for libuv $WANTED and the runner has $found"; exit 1 ;;
+          esac
+
+      - name: Install sysl
+        env:
+          TARGET: ${{ matrix.target }}
+          SUM: ${{ matrix.sum }}
+        run: |
+          file="$RUNNER_TEMP/sysl.tar.gz"
+          curl -fsSL --retry 3 -o "$file" \
+            "https://github.com/sysl-lang/sysl/releases/download/v$SYSL_VERSION/sysl-$SYSL_VERSION-$TARGET.tar.gz"
+          echo "$SUM  $file" | shasum -a 256 -c -
+
+          mkdir -p "$RUNNER_TEMP/sysl"
+          tar -xzf "$file" -C "$RUNNER_TEMP/sysl"
+          dirname "$(find "$RUNNER_TEMP/sysl" -path '*/bin/sysl' -type f)" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: sysl test .
