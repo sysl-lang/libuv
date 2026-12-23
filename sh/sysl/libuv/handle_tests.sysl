@@ -484,11 +484,11 @@ closing_frees()
     churn(lp)
 
     val after = resident_memory().expect("rss")
-    val grew = after - before
 
     // Two rounds that free nothing grow by tens of megabytes; two that free everything grow by
-    // nothing at all. A mebibyte is far below the first and far above the second.
-    assert(grew < 1048576, "closed handles were freed rather than kept")
+    // nothing at all. A mebibyte is far below the first and far above the second. The system may also
+    // take pages back between the two readings, so the second can be the smaller one.
+    assert(after < before + 1048576, "closed handles were freed rather than kept")
 #endif
 
 private work_nothing() -> unit = ()
