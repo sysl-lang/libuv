@@ -179,7 +179,7 @@ failure writes. The codes worth acting on are named in `constants.sysl`.
 | **wake-ups** | `notifier` — the one handle another thread may touch; `waker`, which is the `send` on its own as a value |
 | **signals** | `signal`, `start`, `start_once`, `kill`, `ignore_sigpipe` |
 | **file system events** | `watch`, `fs_event`, `start` (with `FS_EVENT_RECURSIVE`), `stop`, `path`; `FsChange` with `filename`, `renamed`, `changed` |
-| **a directory tree** | `watch_tree`, `refresh`, `path`, `close`, `is_closing`; `TreeChange` with `path`, `kind`, `is_dir`; `Created`, `Removed`, `Modified` |
+| **a directory tree** | `watch_tree`, `refresh`, `unwatched`, `path`, `close`, `is_closing`; `TreeChange` with `path`, `kind`, `is_dir`; `Created`, `Removed`, `Modified` |
 | **streams** | `read_start` (one read buffer per thread, so a waiting reader holds none), `write`, `try_write`, `shutdown`, `listen`, back-pressure |
 | **TCP** | `tcp`, `bind` (with `TCP_IPV6ONLY` and `TCP_REUSEPORT`), `listen`, `accept`, `connect`, `nodelay`, `keepalive`, `sockname` |
 | **pipes** | `pipe`, `pipe_pair`, `socket_pair`, Unix domain sockets, and `write_handle` / `pending_count` / `pending_type` / `accept_pending` for passing a handle |
@@ -499,8 +499,15 @@ when watching begins, on the loop's thread, and a record is kept in memory for e
   reported. The path given to `watch_tree` may itself be a link.
 - **Running out of watches is an `Err`**: `ENOSPC`, from the call if it happens while the tree is
   first read, and in the callback if a later directory cannot be watched. The rest stays watched, and
-  the directory is tried again when something happens to it or on `refresh()`. `EACCES` and `EMFILE`
-  arrive the same way.
+  the directory is tried again when something happens to it or on `refresh()`. `EMFILE` arrives the
+  same way.
+- **A directory that may not be read does not stop the rest being watched.** One found while the tree
+  is first read (`EACCES`, `EPERM`) is left out without an `Err`; one met later is an `Err` in the
+  callback. Only the watched directory itself has to be readable for the call to succeed.
+- **`unwatched()` lists the directories that are not being watched** as it is called, relative and
+  sorted, leaving out those inside another that is listed. One that is watched after all, or removed,
+  is no longer there. On macOS, where one watcher covers the tree, it lists those that could not be
+  read: a change in one is usually not reported.
 - **The watched directory itself going** is `Removed` for everything in it and then one `ENOENT`,
   after which there is nothing more to hear and the tree is only to be closed.
 - **A change may be reported more than once**, and one undone before it was looked at not at all. A
@@ -676,8 +683,10 @@ it, and a missing path refused as `ENOENT`.
 **Each `watch_tree` case runs on every backend the machine has**: a watcher per directory on both
 systems, and FSEvents over the whole tree on macOS as well, with the same assertions. Two things go
 through the function that starts a watcher, since nothing outside can arrange them: files made at the
-moment between a directory being found, watched and listed, and a watch being refused. The refusal
+moment between a directory being found, watched and listed, and a watch being refused. A refused watch
 has also been seen for real, by using up `fs.inotify.max_user_watches` on Linux.
+The cases about directories that may not be read are skipped, and shown as `skip`, when the suite is
+run as root, which can read them all.
 
 **Seven things here were wrong until a test said so**, which is the argument for writing them:
 `again` refuses only a timer that was never started rather than one with no interval; `due_in` still

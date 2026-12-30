@@ -78,15 +78,17 @@ private same_time(a: FileTime, b: FileTime) -> bool = a.seconds == b.seconds && 
 private stamp_of(s: Stat) -> Stamp = Stamp(s.dev, s.ino, s.mode, s.size, s.mtime, s.ctime)
 
 // One name in the snapshot. `complete` is whether a directory is both watched and listed; one that
-// is not is tried again whenever it is looked at.
+// is not is tried again whenever it is looked at. `left_out` is whether it could not be read when the
+// tree first was and has not been watched since: `unwatched` lists it, and the callback is not told.
 private struct Node
     is_dir: bool
     stamp: Stamp
     children: Map[string, &Node]
     watcher: Option[&FsEvent]
     complete: bool
+    left_out: bool
 
-private node_of(s: Stat) -> &Node = Node(s.is_dir(), stamp_of(s), map(), None, false)
+private node_of(s: Stat) -> &Node = Node(s.is_dir(), stamp_of(s), map(), None, false, false)
 
 // Why a name is being looked at, which decides how much of it is.
 private enum Look
@@ -168,6 +170,31 @@ struct TreeWatch
         look_at_root(self, Compare)
         deliver(self)
 
+    /** The directories in the tree that are not being watched, as it stands at this call: paths
+     * relative to `path()`, with `/` between their parts, sorted. Empty when all of it is watched.
+     *
+     * One is here if it was refused when the tree was first read (`EACCES`, `EPERM`) or by a failure
+     * the callback was told of, and until it is watched or has gone. What happens in it is not
+     * reported, and what it holds may not be known. A directory whose parent is itself not watched is
+     * not listed. `"."` is the watched directory itself, which can only become unreadable later.
+     *
+     * **On macOS one watcher covers the whole tree, and a directory is here because it could not be
+     * read.** A change in it is usually not reported, and where this process may look a name up in it
+     * without listing it, a file that was there all along may be reported as `Created`.
+     *
+     * After `ENOENT`, which is the end, and after `close` there is no tree and this is empty.
+     */
+    unwatched(*self) -> Buf[string]
+        val out: Buf[string] = buf()
+
+        if self.closing || self.lost then return out
+
+        if !self.top.complete then out.push(".")
+        add_unwatched(self.top, "", out)
+        out.sort_stable()
+        out
+    end unwatched
+
     /** Stop watching, and call `cb` once libuv has finished with every watcher. Nothing is reported
      * from this call on. A second `close` does nothing, and its callback is not called.
      */
@@ -203,8 +230,14 @@ end TreeWatch
  * is still to be closed. On macOS a libuv older than 1.49 discards the event that says so, and there
  * the end is reported by the next `refresh`.
  *
- * The same failures while the tree is first read are an `Err` from this call, and so are a path that
- * is not there (`ENOENT`) and one that is not a directory (`ENOTDIR`). Nothing is left watching.
+ * **A directory in the tree that may not be read when the tree first is** (`EACCES`, `EPERM`) is left
+ * out, and the rest is watched. `unwatched` lists it and the callback is not told of it. It is tried
+ * again when something happens to it and on `refresh`, and once it can be read what it holds is
+ * reported as `Created`.
+ *
+ * Every other failure while the tree is first read is an `Err` from this call, and so are a `path`
+ * that may not be read, one that is not there (`ENOENT`) and one that is not a directory
+ * (`ENOTDIR`). Nothing is left watching.
  */
 watch_tree(path: string, cb: &Fn(Result[TreeChange, Error]) -> unit,
            lp: &Loop = default_loop()) -> Result[&TreeWatch, Error] =
@@ -237,6 +270,14 @@ private[libuv] watch_tree_with(path: string, cb: &Fn(Result[TreeChange, Error]) 
 
     Ok(t)
 end watch_tree_with
+
+private add_unwatched(node: &Node, rel: string, out: Buf[string])
+    for (name, child) in node.children
+        if child.is_dir
+            val at = joined(rel, name)
+
+            if node.complete && !child.complete then out.push(at)
+            add_unwatched(child, at, out)
 
 // -- Hearing of a change -----------------------------------------------------------------------
 
@@ -306,7 +347,7 @@ private look_at(t: &TreeWatch, parent: &Node, dir: string, name: string, look: L
     lstat_sync(absolute(t, rel)) match
         Err(e) ->
             if !is_gone(e)
-                complain(t, e)
+                fell_short(t, parent, dir, e)
             else if known.is_some()
                 parent.children.remove(name)
                 retire(t, known.unwrap(), rel)
@@ -354,18 +395,13 @@ private visit(t: &TreeWatch, node: &Node, rel: string, look: Look)
         node.watcher = started_on(t, rel) match
             Ok(w) -> Some(w)
             Err(e) ->
-                node.complete = false
-                if !is_gone(e) then complain(t, e)
+                fell_short(t, node, rel, e)
                 None
 
         if old.is_some() then close_watcher(t, old.unwrap())
 
     scandir_sync(absolute(t, rel)) match
-        Err(e) ->
-            // One that has gone is its parent's to report.
-            node.complete = false
-            if !is_gone(e) then complain(t, e)
-
+        Err(e) -> fell_short(t, node, rel, e)
         Ok(entries) ->
             val names: Buf[string] = buf()
 
@@ -377,7 +413,24 @@ private visit(t: &TreeWatch, node: &Node, rel: string, look: Look)
 
             for name in names
                 look_at(t, node, rel, name, look)
+
+    if node.complete then node.left_out = false
 end visit
+
+// The directory `rel` could not be watched, listed, or have a name in it looked at.
+private fell_short(t: &TreeWatch, node: &Node, rel: string, e: Error)
+    node.complete = false
+
+    // One that has gone is its parent's to report.
+    if is_gone(e) then return
+
+    if rel != "" && is_denied(e)
+        if t.starting then node.left_out = true
+
+        if node.left_out then return
+
+    complain(t, e)
+end fell_short
 
 // -- What is reported --------------------------------------------------------------------------
 
@@ -471,3 +524,6 @@ private absolute(t: &TreeWatch, rel: string) -> string =
 
 // The path does not lead anywhere now, whichever part of it went.
 private is_gone(e: Error) -> bool = e.code == ENOENT || e.code == ENOTDIR
+
+// The directory is there, and this process may not read it.
+private is_denied(e: Error) -> bool = e.code == EACCES || e.code == EPERM

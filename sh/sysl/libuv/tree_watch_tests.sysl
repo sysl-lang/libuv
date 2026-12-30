@@ -16,6 +16,7 @@ module sh.sysl.libuv
 // not yet watched, or watched but not yet listed.
 
 import sysl.buf.{Buf, buf}
+import sysl.testing.skip
 
 private val LIMIT_TREE: u64 = 5000
 private val QUIET_TREE: u64 = 900
@@ -691,6 +692,9 @@ tree_out_of_watches_later()
     // The three directories failed in one look, which is one report.
     val first = s.failures.len()
 
+    // What is under a directory that is not watched is not listed beside it.
+    assert_eq(unwatched_in(t), "new")
+
     assert(first < 3, s"not one per directory; reported:${s.report()}")
 
     put_file(dir + "/kept/f", [1])
@@ -701,6 +705,7 @@ tree_out_of_watches_later()
     put_file(dir + "/new/x/missed", [1])
     t.refresh()
     assert_eq(s.count("new/x/missed", Created), 1)
+    assert_eq(unwatched_in(t), "")
 
     put_file(dir + "/new/y/seen", [1])
     run_until(lp, () -> s.has("new/y/seen", Created))
@@ -708,39 +713,257 @@ tree_out_of_watches_later()
     finish_tree(t)
     remove_all(dir)
 
-@test("a directory that may not be read is EACCES")
-tree_unreadable()
+// -- Directories that may not be read ----------------------------------------------------------
+
+private val SHUT: i32 = 0
+private val OPEN: i32 = 448
+
+// The superuser may read any directory, so there is nothing to refuse and the test is reported as
+// skipped. The owner of a directory this process has just made is who it is running as.
+private needs_refusing()
+    val dir = tree_scratch()
+    val owner = stat_sync(dir).expect("there").uid
+
+    remove_all(dir)
+    if owner == 0 then skip("root can read every directory")
+
+private allow(path: string, mode: i32) = chmod_sync(path, mode).expect("mode changed")
+
+private unwatched_in(t: &TreeWatch) -> string
+    var out = ""
+
+    for path in t.unwatched()
+        out = if out == "" then path else out + " " + path
+    out
+
+@test("a directory that becomes unreadable, or is made so, later is EACCES, and is watched once it can be")
+tree_unreadable_later()
+    needs_refusing()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+        val t = tree_on(dir, s, single)
+
+        assert_eq(unwatched_in(t), "")
+        mkdir_sync(dir + "/later", SHUT).expect("made")
+        run_until(lp, () -> s.failures.len() > 0)
+        assert(s.has("later", Created) && s.failed(EACCES) >= 1, s"reported:${s.report()}")
+        assert_eq(unwatched_in(t), "later")
+
+        // Opening it is an event, and it is looked at again.
+        allow(dir + "/later", OPEN)
+        put_file(dir + "/later/f", [1])
+        run_until(lp, () -> s.has("later/f", Created))
+        assert(s.has("later/f", Created), s"reported:${s.report()}")
+        assert_eq(unwatched_in(t), "")
+
+        s.clear()
+        allow(dir + "/later", SHUT)
+        t.refresh()
+        assert_eq(s.failed(EACCES), 1)
+        assert_eq(unwatched_in(t), "later")
+
+        allow(dir + "/later", OPEN)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("directories that may not be read at the start are left out, at any depth, and the rest is watched")
+tree_unreadable_at_start()
+    needs_refusing()
     on_each_backend((single) ->
         val lp = default_loop()
         val dir = tree_scratch()
         val s = told()
 
-        // The superuser may read anything, so there is nothing to refuse. The owner of a directory
-        // this process has just made is who it is running as.
-        if stat_sync(dir).expect("there").uid != 0
-            make_dir(dir + "/shut")
-            chmod_sync(dir + "/shut", 0).expect("shut")
-            assert_eq(watch_tree_with(dir, (r) -> (), lp, single, start_watcher).unwrap_err().code,
-                      EACCES)
-            chmod_sync(dir + "/shut", 448).expect("opened")
+        make_dir(dir + "/shut")
+        make_dir(dir + "/shut/inner")
+        make_dir(dir + "/a")
+        make_dir(dir + "/a/b")
+        make_dir(dir + "/a/b/shut")
+        make_dir(dir + "/z")
+        allow(dir + "/shut", SHUT)
+        allow(dir + "/a/b/shut", SHUT)
 
-            val t = tree_on(dir, s, single)
+        val t = tree_at_once(dir, s, single)
 
-            mkdir_sync(dir + "/later", 0).expect("made")
-            run_until(lp, () -> s.failures.len() > 0)
-            assert(s.has("later", Created) && s.failed(EACCES) >= 1, s"reported:${s.report()}")
+        assert_eq(unwatched_in(t), "a/b/shut shut")
+        if SETTLE_TREE != 0 then run_for(lp, SETTLE_TREE + 200)
+        t.refresh()
+        assert_eq(s.failures.len(), 0)
+        assert_eq(unwatched_in(t), "a/b/shut shut")
 
-            // Opening it is an event, and it is looked at again.
-            put_file(dir + "/shut/f", [1])
-            chmod_sync(dir + "/later", 448).expect("opened")
-            put_file(dir + "/later/f", [1])
-            run_until(lp, () -> s.has("later/f", Created))
-            assert(s.has("later/f", Created), s"reported:${s.report()}")
+        for name in ["top", "a/mid", "a/b/beside", "z/after"]
+            put_file(dir + "/" + name, [1])
+            run_until(lp, () -> s.has(name, Created))
+            assert(s.has(name, Created), s"$name is heard; reported:${s.report()}")
+
+        assert_eq(s.failures.len(), 0)
+        allow(dir + "/shut", OPEN)
+        allow(dir + "/a/b/shut", OPEN)
+        finish_tree(t)
+        assert_eq(unwatched_in(t), "")
+        remove_all(dir))
+
+@test("a directory that may be listed but not searched is left out the same way")
+tree_unsearchable_at_start()
+    needs_refusing()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/list")
+        put_file(dir + "/list/f", [1])
+        allow(dir + "/list", S_IRUSR)
+
+        val t = tree_at_once(dir, s, single)
+
+        assert_eq(unwatched_in(t), "list")
+        allow(dir + "/list", OPEN)
+        t.refresh()
+        assert_eq(s.count("list/f", Created), 1)
+        assert_eq(unwatched_in(t), "")
+        assert_eq(s.failures.len(), 0)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a directory left out and then made readable is watched on refresh, and what is in it reported")
+tree_unreadable_then_refreshed()
+    needs_refusing()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+        make_dir(dir + "/a/shut")
+        make_dir(dir + "/a/shut/in")
+        put_file(dir + "/a/shut/in/f", [1])
+        make_dir(dir + "/other")
+        allow(dir + "/a/shut", SHUT)
+        allow(dir + "/other", SHUT)
+
+        val t = tree_on(dir, s, single)
+
+        assert_eq(unwatched_in(t), "a/shut other")
+        allow(dir + "/a/shut", OPEN)
+        t.refresh()
+        assert_eq(s.count("a/shut/in", Created), 1)
+        assert_eq(s.count("a/shut/in/f", Created), 1)
+        assert_eq(s.count("a/shut", Created), 0)
+        assert_eq(unwatched_in(t), "other")
+
+        put_file(dir + "/a/shut/in/new", [1])
+        run_until(lp, () -> s.has("a/shut/in/new", Created))
+        assert(s.has("a/shut/in/new", Created), s"it is watched; reported:${s.report()}")
+        assert_eq(s.failures.len(), 0)
+
+        // It has been watched, so losing it again is told.
+        allow(dir + "/a/shut", SHUT)
+        t.refresh()
+        assert(s.failed(EACCES) >= 1, s"reported:${s.report()}")
+        assert_eq(unwatched_in(t), "a/shut other")
+
+        allow(dir + "/a/shut", OPEN)
+        allow(dir + "/other", OPEN)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a directory left out and then removed is Removed, and is no longer listed")
+tree_unreadable_then_removed()
+    needs_refusing()
+    on_each_backend((single) ->
+        val lp = default_loop()
+        val dir = tree_scratch()
+        val s = told()
+
+        for name in ["heard", "refreshed", "stays"]
+            mkdir_sync(dir + "/" + name, SHUT).expect("made")
+
+        val t = tree_on(dir, s, single)
+
+        assert_eq(unwatched_in(t), "heard refreshed stays")
+        rmdir_sync(dir + "/heard").expect("removed")
+        run_until(lp, () -> s.has("heard", Removed))
+        assert_eq(s.count("heard", Removed), 1)
+        assert_eq(unwatched_in(t), "refreshed stays")
+
+        rmdir_sync(dir + "/refreshed").expect("removed")
+        t.refresh()
+        assert_eq(s.count("refreshed", Removed), 1)
+        assert_eq(unwatched_in(t), "stays")
+        assert_eq(s.failures.len(), 0)
+
+        allow(dir + "/stays", OPEN)
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a watched directory that may not be read itself is refused, and later is listed as .")
+tree_unreadable_root()
+    needs_refusing()
+    on_each_backend((single) ->
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+
+        for mode in [SHUT, S_IRUSR]
+            allow(dir, mode)
+
+            val refused = watch_tree_with(dir, (r) -> s.hear(r), default_loop(), single, start_watcher)
+
+            allow(dir, OPEN)
+            assert_eq(refused.unwrap_err().code, EACCES)
+            assert(!default_loop().run().expect("the loop ran"), "nothing is left open")
+
+        val t = tree_on(dir, s, single)
+
+        allow(dir, SHUT)
+        t.refresh()
+        allow(dir, OPEN)
+        assert_eq(s.failed(EACCES), 1)
+        assert_eq(unwatched_in(t), ".")
+
+        t.refresh()
+        assert_eq(unwatched_in(t), "")
+        finish_tree(t)
+        remove_all(dir))
+
+@test("a watcher refused with EPERM leaves its directory out, and with ENOSPC or EMFILE refuses the tree")
+tree_watcher_refused_at_start()
+    for code in [EPERM, EACCES, ENOSPC, EMFILE]
+        val dir = tree_scratch()
+        val s = told()
+
+        make_dir(dir + "/a")
+        make_dir(dir + "/a/denied")
+        make_dir(dir + "/b")
+        make_dir(dir + "/b/refused")
+        make_dir(dir + "/c")
+
+        // One is always denied, first, so that a refusal has to be told apart from it.
+        val start: StartWatcher = (w, path, cb, flags) ->
+            if path.ends_with("/denied")
+                Err(Error(EACCES))
+            else if path.ends_with("/refused")
+                Err(Error(code))
+            else
+                w.start(path, cb, flags)
+
+        val r = watch_tree_with(dir, (r) -> s.hear(r), default_loop(), false, start)
+
+        if code == EPERM || code == EACCES
+            val t = r.expect("watching")
+
+            assert_eq(unwatched_in(t), "a/denied b/refused")
             finish_tree(t)
         else
-            lp.run().expect("the loop ran")
+            assert_eq(r.unwrap_err().code, code)
+            assert(!default_loop().run().expect("the loop ran"), "the watchers it had made are closed")
 
-        remove_all(dir))
+        assert_eq(s.failures.len(), 0)
+        remove_all(dir)
+end tree_watcher_refused_at_start
 
 // -- Refreshing and closing --------------------------------------------------------------------
 
