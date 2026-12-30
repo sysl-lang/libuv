@@ -681,6 +681,9 @@ tree_out_of_watches_later()
 
     val t = watch_tree_with(dir, (r) -> s.hear(r), lp, false, start).expect("watching")
 
+    // On macOS the making of `dir` itself may still be heard of here, and has its watcher replaced:
+    // that is over before any is refused.
+    if SETTLE_TREE != 0 then run_for(lp, SETTLE_TREE + 200)
     full.n = 1
     make_dir(dir + "/new")
     make_dir(dir + "/new/x")
